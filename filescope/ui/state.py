@@ -195,11 +195,13 @@ def apply_filters(rows: list, state: UiState, confirmed: set[str]) -> list:
     return out
 
 
-def record_history(settings: Settings, state: UiState, hits: int, elapsed: float) -> None:
+def record_history(settings: Settings, state: UiState | SearchConfig, hits: int, elapsed: float,
+                   form: dict | None = None) -> None:
     settings.add_history(
         {
-            "query": state.combined_query(),
-            "root": state.root,
+            "query": state.combined_query() if isinstance(state, UiState) else state.query,
+            "root": state.root if isinstance(state, UiState) else "; ".join(state.roots),
+            "form": form,
             "mode": state.mode,
             "hits": hits,
             "elapsed": round(elapsed, 3),

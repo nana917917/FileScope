@@ -852,36 +852,79 @@ class IndexStatusDialog(Dialog):
 
 
 class ListDialog(Dialog):
-    """Presets / history picker."""
+    """Searchable picker for history, presets and saved results."""
 
-    def __init__(self, parent, *, title: str, entries: list[tuple[str, object]], empty_message: str) -> None:
-        super().__init__(parent, title, width=520, height=380)
+    def __init__(self, parent, *, title: str, entries: list[tuple[str, object]], empty_message: str,
+                 accept_label: str = "使う", alternate: str = "", searchable: bool = False) -> None:
+        super().__init__(parent, title, width=625, height=380)
         self.entries = entries
+        self.empty_message = empty_message
+        self.alternate = alternate
+        self.filtered = entries
         body = ttk.Frame(self, padding=10)
         body.pack(fill="both", expand=True)
-        self.listbox = tk.Listbox(body, height=14)
+        self.filter_text = tk.StringVar()
+        if searchable:
+            ttk.Entry(body, textvariable=self.filter_text).pack(fill="x", pady=(0, 6))
+            self.filter_text.trace_add("write", self._refresh)
+        list_area = ttk.Frame(body)
+        list_area.pack(fill="both", expand=True)
+        self.listbox = tk.Listbox(list_area, height=14, exportselection=False)
         self.listbox.pack(side="left", fill="both", expand=True)
-        scroll = ttk.Scrollbar(body, orient="vertical", command=self.listbox.yview)
+        scroll = ttk.Scrollbar(list_area, orient="vertical", command=self.listbox.yview)
         self.listbox.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
-        for label, _value in entries:
-            self.listbox.insert("end", label)
-        if not entries:
-            self.listbox.insert("end", empty_message)
-            self.listbox.configure(state="disabled")
+        self._refresh()
         self.listbox.bind("<Double-Button-1>", lambda _event: self._accept())
+        self.listbox.bind("<Return>", lambda _event: self._accept())
         buttons = ttk.Frame(self)
         buttons.pack(fill="x", padx=10, pady=8)
-        ttk.Button(buttons, text="使う", command=self._accept).pack(side="right")
+        ttk.Button(buttons, text=accept_label, command=self._accept).pack(side="right")
+        if alternate:
+            ttk.Button(buttons, text=alternate, command=lambda: self._accept(True)).pack(side="right", padx=4)
         ttk.Button(buttons, text="閉じる", command=self._cancel).pack(side="right", padx=4)
 
-    def _accept(self) -> None:
-        if not self.entries:
-            return
+    def _refresh(self, *_args):
+        term = self.filter_text.get().strip().casefold()
+        self.filtered = [(label, value) for label, value in self.entries if term in label.casefold()]
+        self.listbox.configure(state="normal")
+        self.listbox.delete(0, "end")
+        if self.filtered:
+            self.listbox.insert("end", *(label for label, _value in self.filtered))
+        else:
+            self.listbox.insert("end", "一致する項目がありません" if term else self.empty_message)
+            self.listbox.configure(state="disabled")
+
+    def _accept(self, alternate: bool = False) -> None:
         selection = self.listbox.curselection()
-        if not selection:
+        if not selection or not self.filtered:
             return
-        self._close(self.entries[selection[0]][1])
+        value = self.filtered[selection[0]][1]
+        self._close((value, alternate) if self.alternate else value)
+
+
+class SaveResultsDialog(Dialog):
+    def __init__(self, parent, name: str) -> None:
+        super().__init__(parent, "検索結果を保存", width=525, height=210)
+        self.name = tk.StringVar(value=name)
+        self.evidence = tk.BooleanVar(value=False)
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="保存名").pack(anchor="w")
+        entry = ttk.Entry(body, textvariable=self.name)
+        entry.pack(fill="x", pady=(4, 8))
+        entry.select_range(0, "end")
+        entry.focus_set()
+        ttk.Checkbutton(body, text="一致箇所の抜粋もローカルに保存する", variable=self.evidence).pack(anchor="w")
+        buttons = ttk.Frame(body)
+        buttons.pack(side="bottom", fill="x")
+        ttk.Button(buttons, text="保存", command=self._accept).pack(side="right")
+        ttk.Button(buttons, text="キャンセル", command=self._cancel).pack(side="right", padx=6)
+        entry.bind("<Return>", lambda _event: self._accept())
+
+    def _accept(self):
+        if self.name.get().strip():
+            self._close((self.name.get().strip(), self.evidence.get()))
 
 
 class ShortcutsDialog(Dialog):

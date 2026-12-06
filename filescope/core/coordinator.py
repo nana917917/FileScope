@@ -47,7 +47,7 @@ from .models import (
 )
 from .paths import classify_kind, normalized_key
 from .query import parse_query
-from .scanner import iter_entries
+from .scanner import iter_entries, refresh_entry
 
 log = get_logger("pipeline")
 
@@ -117,11 +117,13 @@ class SearchSession:
         config: SearchConfig,
         *,
         events_queue: queue.Queue[object] | None = None,
+        target_paths: tuple[str, ...] | None = None,
         database: IndexDatabase | None = None,
         ocr_cache: OcrCache | None = None,
         ocr_available: bool = False,
     ) -> None:
         self.config = config
+        self.target_paths = target_paths
         self.events: queue.Queue = events_queue or queue.Queue(maxsize=EVENT_QUEUE_SIZE)
         self.database = database if config.index_enabled else None
         self.ocr_cache = ocr_cache
@@ -282,6 +284,9 @@ class SearchSession:
         try:
             # Candidate generation may scan a large SQLite index. It must finish
             # before discovery dispatches entries, but need not block Tk.
+            if self.target_paths is not None:
+                self._enumerate_targets()
+                return
             if not self.cancel_event.is_set():
                 self._prepare_index_candidates()
             per_root_keys: dict[str, set[str]] = {}
@@ -334,6 +339,28 @@ class SearchSession:
                 for _ in range(max(1, self.config.workers)):
                     self._general_queue.put(_SENTINEL)
                 self._pdf_queue.put(_SENTINEL)
+
+    def _enumerate_targets(self) -> None:
+        seen = set()
+        for path in self.target_paths:
+            self._pause_event.wait()
+            if self.cancel_event.is_set():
+                return
+            key = normalized_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            with self._lock:
+                self.coverage.discovered += 1
+            try:
+                with self._measure("discovery"):
+                    entry = refresh_entry(path)
+            except OSError:
+                self._add_issue(Issue(
+                    path, "target-unavailable", "ファイルが見つからないかアクセスできません", Severity.WARN
+                ))
+                continue
+            self._dispatch(entry)
 
     def _discover(self, root: str, **kwargs):
         iterator = iter(iter_entries(root, **kwargs))
@@ -855,7 +882,7 @@ class SearchSession:
         if not self._pause_event.is_set():
             return "一時停止中"
         if not self._discovery_done:
-            return "フォルダを確認しています"
+            return "対象ファイルを確認しています" if self.target_paths is not None else "フォルダを確認しています"
         if self._pdf_active:
             return "PDFの文字を読み取っています"
         if self._index_active:

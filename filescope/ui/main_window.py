@@ -9,7 +9,8 @@ import threading
 import time
 import tkinter as tk
 from contextlib import suppress
-from tkinter import filedialog, messagebox, ttk
+from dataclasses import replace
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .. import paths
 from ..config import (
@@ -29,7 +30,10 @@ from ..core.models import (
     SourceType,
 )
 from ..core.paths import normalized_key
+from ..core.query import parse_query
+from ..core.saved_results import ResultSet, SavedResults, merge_retry
 from ..diagnostics import collect as collect_diagnostics
+from ..errors import QuerySyntaxError
 from ..index.database import IndexDatabase
 from ..logging_setup import get_logger
 from ..ocr_cache import OcrCache
@@ -87,6 +91,14 @@ class MainWindow(ttk.Frame):
         )
         self.model = results_module.ResultModel()
         self.session: SearchSession | None = None
+        self._result_set: ResultSet | None = None
+        self._other_result_set: ResultSet | None = None
+        self._search_pending = False
+        self._run_scope = "all"
+        self._run_origin: ResultSet | None = None
+        self._run_form: dict | None = None
+        self._saved_results = SavedResults()
+        self._saved_queue: queue.Queue = queue.Queue()
         self._result_roots: tuple[str, ...] = ()
         self.database: IndexDatabase | None = None
         self.ocr_cache = OcrCache()
@@ -186,6 +198,9 @@ class MainWindow(ttk.Frame):
     def _build_menu(self) -> None:
         menu = tk.Menu(self.master)
         file_menu = tk.Menu(menu, tearoff=0)
+        file_menu.add_command(label="検索結果を名前を付けて保存…", command=self.save_search_results)
+        file_menu.add_command(label="保存済み結果を開く・削除…", command=self.open_saved_results)
+        file_menu.add_separator()
         file_menu.add_command(label="結果をCSV保存…", command=self.export_csv, accelerator="Ctrl+S")
         file_menu.add_command(label="検索条件をプリセット保存…", command=self.save_preset)
         file_menu.add_separator()
@@ -195,7 +210,9 @@ class MainWindow(ttk.Frame):
         search = tk.Menu(menu, tearoff=False)
         search.add_command(label="検索履歴…", command=self.open_history)
         search.add_command(label="プリセット…", command=self.open_presets)
-        search.add_command(label="追加条件（本文も再検索）", command=lambda: self._toggle_section(self.refine_frame, before=self.facet_frame))
+        search.add_command(label="同じ条件でフォルダー全体を再検索", command=self.rerun_saved_query)
+        search.add_command(label="問題のあるファイルを再試行…", command=self.retry_issues)
+        search.add_command(label="検索時間と対象範囲…", command=self.show_search_timing)
         menu.add_cascade(label="検索", menu=search)
 
         appearance = tk.Menu(menu, tearoff=False)
@@ -428,6 +445,16 @@ class MainWindow(ttk.Frame):
         results_bar.pack(fill="x", pady=(0, 4))
         ttk.Label(results_bar, text="検索結果", style="Section.TLabel").pack(side="left")
         ttk.Label(results_bar, textvariable=self._result_count_text, style="Muted.TLabel").pack(side="left", padx=8)
+        add_search = ttk.Menubutton(results_bar, text="追加検索")
+        add_search.pack(side="left", padx=4)
+        add_menu = tk.Menu(add_search, tearoff=False)
+        add_menu.add_command(label="表示だけ絞り込む", command=lambda: self.path_filter_entry.focus_set())
+        add_menu.add_command(label="結果内検索…", command=self.refine_results)
+        add_menu.add_command(label="追加条件でフォルダー全体を再検索", command=lambda: self._toggle_section(
+            self.refine_frame, before=self.facet_frame))
+        add_menu.add_separator()
+        add_menu.add_command(label="元の結果・結果内検索の切り替え", command=self.switch_result_set)
+        add_search.configure(menu=add_menu)
         self.refine_frame = ttk.Frame(left)
         ttk.Label(self.refine_frame, text="追加条件（本文も再検索）").pack(side="left")
         entry = ttk.Entry(self.refine_frame, textvariable=self._refine_var)
@@ -460,7 +487,8 @@ class MainWindow(ttk.Frame):
             )
         self.path_filter = tk.StringVar()
         ttk.Label(self.facet_inner, text="名前・パス").pack(side="left", padx=(5, 2))
-        ttk.Entry(self.facet_inner, textvariable=self.path_filter, width=13).pack(side="left", padx=(0, 4))
+        self.path_filter_entry = ttk.Entry(self.facet_inner, textvariable=self.path_filter, width=13)
+        self.path_filter_entry.pack(side="left", padx=(0, 4))
         self._filter_job = None
         self.path_filter.trace_add("write", self._schedule_filter)
         self.source_facet_frame = ttk.Frame(self.facet_inner)
@@ -656,38 +684,54 @@ class MainWindow(ttk.Frame):
             self._progress_text.set("検索準備中 · OCRと索引を確認しています")
             self.cancel_button.configure(state="normal")
             return
-        if self.session is not None and not self.session.finished:
-            self.session.cancel()
-
-        self._search_generation += 1
-
+        config = self.state.to_config(self.settings)
+        try:
+            parse_query(config.query, legacy_operator=config.legacy_operator)
+        except QuerySyntaxError as exc:
+            messagebox.showerror("検索式エラー", exc.message, parent=self.master)
+            self._set_status(f"検索式エラー: {exc.message}")
+            self.query_entry.focus_set()
+            self.query_entry.selection_range(0, "end")
+            return
+        if self._search_busy():
+            return
         for root in roots:
             self.settings.remember_root(root)
         self.root_combo.configure(values=self.settings.recent_roots)
+        self._launch_search(config, form=preset_from_state(self.state, ""))
+
+    def _search_busy(self) -> bool:
+        if self._startup_pending or self._search_pending or (
+            self.session is not None and not self.session.finished
+        ):
+            self._set_status("検索の準備または実行中です")
+            return True
+        return False
+
+    def _launch_search(self, config, *, targets=None, scope="all", origin=None, form=None) -> None:
+        self._search_generation += 1
+        self._search_pending = True
+        self._run_scope = scope
+        self._run_origin = origin
+        self._run_form = form
+        if scope == "all":
+            self._other_result_set = None
+        self._result_set = None
         self.model.clear()
         self._window_start = 0
         self._clear_issues()
         self._render_results()
         self.preview.clear()
         self._status_text.set("")
-        self._progress_text.set("検索準備中")
+        self._progress_text.set("検索準備中" if targets is None else f"指定ファイル {len(targets):,}件を確認中")
         self._start_progress()
         self.search_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self.pause_button.configure(state="normal", text="一時停止")
-
-        config = self.state.to_config(self.settings)
-        self._result_roots = tuple(roots)
-        self.session = SearchSession(
-            config,
-            database=self.database,
-            ocr_cache=self.ocr_cache,
-            ocr_available=self.ocr_status.ready,
-        )
+        self._result_roots = config.roots
+        self.session = SearchSession(config, target_paths=targets, database=self.database,
+                                     ocr_cache=self.ocr_cache, ocr_available=self.ocr_status.ready)
         self.session.start()
-        # Drain once right away and continue on the faster "search running"
-        # interval, so the first results appear as soon as they exist instead of
-        # waiting for the next idle tick.
         self._wake_drain()
 
     def _wake_drain(self) -> None:
@@ -756,6 +800,7 @@ class MainWindow(ttk.Frame):
                 elif isinstance(event, events.CoverageChanged):
                     self._coverage_text.set(event.coverage.line())
                 elif isinstance(event, events.QueryFailed):
+                    self._search_pending = False
                     messagebox.showerror("検索式エラー", event.message)
                     self._stop_progress()
                     self._finish_buttons()
@@ -768,8 +813,12 @@ class MainWindow(ttk.Frame):
                     # ``_on_finished`` renders once with every result already in
                     # the model, so the throttled refresh above is not needed.
                     needs_render = False
+            if self._search_pending and session.finished and session.summary and session.events.empty():
+                self._on_finished(session.summary)
+                needs_render = False
         self._drain_issue_action_results()
         self._drain_autosave_results()
+        self._drain_saved_results()
         # Phase-2 updates only touch their own rows, so the selection and the
         # scroll position are preserved.
         self._apply_full_scan_updates()
@@ -792,29 +841,39 @@ class MainWindow(ttk.Frame):
         return DRAIN_MS
 
     def _on_finished(self, summary) -> None:
+        self._search_pending = False
+        scope, origin = self._run_scope, self._run_origin
+        self._run_scope, self._run_origin = "all", None
+        config = self.session.config if self.session else self.state.to_config(self.settings)
+        result_set = ResultSet(config, summary)
         self._finish_buttons()
         self._stop_progress()
-        self._coverage_text.set(summary.coverage.line())
-        elapsed = summary.elapsed
-        duration = f"{int(elapsed // 60)}分{int(elapsed % 60)}秒" if elapsed >= 60 else f"{elapsed:.1f}秒"
-        if summary.truncated:
-            status = (
-                f"検索終了（結果上限）｜{summary.coverage.scanned:,}件処理済み｜"
-                f"{len(summary.results):,}資料一致｜{duration}"
+        if scope == "retry" and origin is not None:
+            self._install_result_set(merge_retry(origin, summary, self.session.target_paths))
+            self._set_status("問題ファイルの再試行を中断しました" if summary.coverage.cancelled
+                             else f"問題ファイルの再試行終了｜{summary.coverage.scanned:,}件処理")
+            return
+        if scope == "refine" and origin is not None:
+            self._other_result_set = origin
+            result_set = replace(
+                result_set, scope="refine", source_count=len(origin.summary.results),
+                source_limited=origin.incomplete or origin.source_limited,
             )
-        elif summary.coverage.cancelled:
-            status = f"検索中断｜{summary.coverage.scanned:,}件処理済み｜{len(summary.results):,}資料一致｜{duration}"
-        else:
-            partial = bool(summary.coverage.errors or summary.coverage.skipped_online
-                           or summary.coverage.skipped_size or summary.coverage.warnings)
-            label = "検索終了（一部未確認あり）" if partial else "検索完了"
-            status = f"{label}｜{len(summary.results):,}資料一致｜{duration}"
+        self._result_set = result_set
+        if len(self.model.all_rows) != len(summary.results):
+            self.model.clear()
+            confirmed = self.settings.confirmed_set()
+            for row in summary.results:
+                self.model.add(row, confirmed=normalized_key(row.path) in confirmed)
+        self._coverage_text.set(summary.coverage.line())
+        status = self._result_set_status(result_set)
         self._rebuild_facets()
         self._render_results()
-        record_history(self.settings, self.state, len(summary.results), elapsed)
-        self.settings.save()
+        if scope == "all":
+            record_history(self.settings, config, len(summary.results), summary.elapsed, self._run_form)
+            self.settings.save()
         self._status_text.set(status)
-        if self.settings.autosave_results and summary.results:
+        if scope == "all" and self.settings.autosave_results and summary.results:
             generation = self._search_generation
             self._progress_text.set(f"{status}｜結果保存中")
             self._autosave_thread = threading.Thread(
@@ -1104,11 +1163,13 @@ class MainWindow(ttk.Frame):
         if result.path == self.preview.current_path:
             # Already displayed: do not restart the (expensive) load.
             return
-        config = self.state.to_config(self.settings)
+        config = self._result_set.config if self._result_set else (
+            self.session.config if self.session is not None else self.state.to_config(self.settings)
+        )
         generation = self._search_generation
-        matcher = self.session.matcher if self.session is not None else None
+        matcher = self.session.matcher if self.session is not None else self._matcher_for(config)
         self.preview.show(
-            result, config, search_text=self.state.query,
+            result, config,
             ocr_cache=self.ocr_cache, ocr_available=self.ocr_status.ready,
             on_chunks=lambda item, chunks: self._on_preview_chunks(item, chunks, generation, matcher),
         )
@@ -1155,24 +1216,20 @@ class MainWindow(ttk.Frame):
             )
 
     def _current_matcher(self):
+        return MainWindow._matcher_for(self.state.to_config(getattr(self, "settings", Settings())))
+
+    @staticmethod
+    def _matcher_for(config):
         from ..core.matcher import MatchOptions, QueryMatcher
-        from ..core.query import parse_query
 
         try:
-            node = parse_query(self.state.combined_query(), legacy_operator=self.state.legacy_operator)
-        except Exception:
+            node = parse_query(config.query, legacy_operator=config.legacy_operator)
+        except QuerySyntaxError:
             return None
-        if node is None:
-            return None
-        return QueryMatcher(
-            node,
-            MatchOptions(
-                case_sensitive=self.state.case_sensitive,
-                ignore_width=self.state.ignore_width,
-                part_number_mode=self.state.part_number_mode,
-                include_path_names=self.state.search_path_names,
-            ),
-        )
+        return QueryMatcher(node, MatchOptions(
+            case_sensitive=config.case_sensitive, ignore_width=config.ignore_width,
+            part_number_mode=config.part_number_mode, include_path_names=config.search_path_names,
+        ))
 
     def _apply_full_scan_updates(self) -> bool:
         """UI-thread application of the phase-2 results."""
@@ -1216,6 +1273,8 @@ class MainWindow(ttk.Frame):
         menu.add_command(label="ファイルを開く", command=self._open_issue_file)
         menu.add_command(label="フォルダーを開く", command=self._reveal_issue_folder)
         menu.add_command(label="パスをコピー", command=self._copy_issue_path)
+        menu.add_command(label="この問題ファイルを再試行…", command=lambda: self.retry_issues(
+            selected=self._selected_issue_path()))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1333,6 +1392,204 @@ class MainWindow(ttk.Frame):
         self.state.refine_text = ""
         self._update_search_context()
         self.start_search()
+
+    # ----------------------------------------------------------- saved results
+    def _result_set_status(self, result_set: ResultSet) -> str:
+        summary = result_set.summary
+        if summary.truncated:
+            label = "検索終了（結果上限）"
+        elif summary.coverage.cancelled:
+            label = "検索中断"
+        elif result_set.incomplete:
+            label = "検索終了（一部未確認あり）"
+        else:
+            label = "検索完了"
+        parts = [label, f"{len(summary.results):,}資料一致", f"{summary.elapsed:.1f}秒"]
+        if result_set.scope == "refine":
+            parts.insert(0, f"結果内検索（元の一致 {result_set.source_count:,}件"
+                         f"{'・元の結果に未確認あり' if result_set.source_limited else ''}）")
+        if result_set.retried_count:
+            parts.append(f"再試行 {result_set.retried_count:,}件反映")
+        if result_set.saved_at:
+            at = time.strftime("%Y-%m-%d %H:%M", time.localtime(summary.started_at))
+            parts.insert(0, f"保存時点の結果「{result_set.saved_name}」｜検索日時 {at}")
+        return "｜".join(parts)
+
+    def _install_result_set(self, result_set: ResultSet) -> None:
+        self._search_generation += 1
+        self.session = None
+        self._result_set = result_set
+        self._result_roots = result_set.config.roots
+        self._window_start = 0
+        self.preview.clear()
+        self.model.clear()
+        self._clear_issues()
+        confirmed = self.settings.confirmed_set()
+        for row in result_set.summary.results:
+            self.model.add(row, confirmed=normalized_key(row.path) in confirmed)
+        for issue in result_set.summary.issues:
+            self._add_issue(issue)
+        self._rebuild_facets()
+        self._render_results()
+        self._coverage_text.set(result_set.summary.coverage.line())
+        status = self._result_set_status(result_set)
+        self._progress_text.set(status)
+        self._status_text.set(status)
+
+    def refine_results(self) -> None:
+        if self._search_busy():
+            return
+        current = self._result_set
+        if current is None or not current.summary.results:
+            messagebox.showinfo("結果内検索", "先に検索するか、保存済み結果を開いてください。", parent=self.master)
+            return
+        count = len(current.summary.results)
+        note = "\n元の検索には中断・未確認・結果上限があります。" if current.incomplete or current.source_limited else ""
+        additional = simpledialog.askstring(
+            "結果内検索",
+            f"前回の一致 {count:,}件を対象にします（表示フィルターで隠れている資料も含む）。"
+            f"\n元の条件と追加条件の両方を満たす資料を確認します。新規資料は全体検索で探せます。{note}"
+            "\n\n追加する検索式",
+            parent=self.master,
+        )
+        if not additional or not additional.strip():
+            return
+        config = replace(current.refinement(additional.strip()), confirmed=frozenset(self.settings.confirmed_set()))
+        try:
+            parse_query(additional, legacy_operator=config.legacy_operator)
+            parse_query(config.query, legacy_operator=config.legacy_operator)
+        except QuerySyntaxError as exc:
+            messagebox.showerror("検索式エラー", exc.message, parent=self.master)
+            return
+        self._launch_search(config, targets=tuple(row.path for row in current.summary.results),
+                            scope="refine", origin=current)
+
+    def switch_result_set(self) -> None:
+        if self._search_busy() or self._result_set is None or self._other_result_set is None:
+            return
+        previous = self._other_result_set
+        self._other_result_set = self._result_set
+        self._install_result_set(previous)
+
+    def rerun_saved_query(self) -> None:
+        if self._search_busy() or self._result_set is None:
+            return
+        config = self._result_set.config
+        if not messagebox.askyesno("全体を再検索", "この結果の検索式と設定で、検索場所の全体を検索しますか？",
+                                   parent=self.master):
+            return
+        self._launch_search(replace(config, confirmed=frozenset(self.settings.confirmed_set())))
+
+    def retry_issues(self, *, selected: str = "") -> None:
+        if self._search_busy() or self._result_set is None:
+            return
+        current = self._result_set
+        targets = tuple({
+            normalized_key(issue.path): issue.path for issue in current.summary.issues
+            if issue.path and issue.code not in ("scan-dir", "scan-stat", "result-cap")
+            and (not selected or normalized_key(issue.path) == normalized_key(selected))
+        }.values())
+        if not targets:
+            messagebox.showinfo("問題ファイルの再試行",
+                                "再試行できるファイルはありません。フォルダーの探索エラーは全体検索で確認できます。",
+                                parent=self.master)
+            return
+        config = replace(current.config, limits=replace(self.settings.limits),
+                         online_files_policy=self.state.online_files_policy,
+                         confirmed=frozenset(self.settings.confirmed_set()))
+        limits_changed = config.limits != current.config.limits
+        policy_label = ONLINE_POLICY_LABELS.get(config.online_files_policy, config.online_files_policy)
+        if not messagebox.askyesno(
+            "問題ファイルの再試行",
+            f"記録されている問題ファイル {len(targets):,}件を元の条件で確認します。"
+            f"\nサイズ上限：{'現在の設定' if limits_changed else '検索時と同じ'}"
+            f"\nオンライン専用：{policy_label}\nフォルダーの探索エラーは対象範囲外です。",
+            parent=self.master,
+        ):
+            return
+        self._launch_search(config, targets=targets, scope="retry", origin=current)
+
+    def _start_saved_task(self, action: str, method, *args, **kwargs) -> None:
+        generation = self._search_generation
+
+        def run():
+            try:
+                value = method(*args, **kwargs)
+                self._saved_queue.put((action, generation, value, ""))
+            except Exception as exc:
+                self._saved_queue.put((action, generation, None, type(exc).__name__))
+
+        threading.Thread(target=run, name="filescope-saved-results", daemon=True).start()
+
+    def _drain_saved_results(self) -> None:
+        while True:
+            try:
+                action, generation, value, error = self._saved_queue.get_nowait()
+            except queue.Empty:
+                return
+            if generation != self._search_generation:
+                continue
+            if error:
+                messagebox.showerror("保存済み結果", f"操作に失敗しました（{error}）", parent=self.master)
+            elif action == "load" and not self._search_busy():
+                self._other_result_set = None
+                self._install_result_set(value)
+            elif action == "save":
+                self._set_status("検索結果をローカルに保存しました")
+            elif action == "delete":
+                self._set_status("保存済み結果を削除しました")
+
+    def save_search_results(self) -> None:
+        if self._search_busy() or self._result_set is None:
+            return
+        current = self._result_set
+        initial = time.strftime("検索結果 %Y-%m-%d %H:%M", time.localtime(current.summary.started_at))
+        choice = dialogs.SaveResultsDialog(self.master, initial).show()
+        if choice:
+            name, evidence = choice
+            self._start_saved_task("save", self._saved_results.save, name, current, include_evidence=evidence)
+
+    def open_saved_results(self) -> None:
+        if self._search_busy():
+            return
+        try:
+            entries = [
+                (f"{name}   {time.strftime('%Y-%m-%d %H:%M', time.localtime(at))}   {count:,}資料", key)
+                for key, name, at, count in self._saved_results.list()
+            ]
+        except Exception as exc:
+            messagebox.showerror("保存済み結果", f"一覧を読み込めません（{type(exc).__name__}）", parent=self.master)
+            return
+        choice = dialogs.ListDialog(self.master, title="保存済み結果", entries=entries, searchable=True,
+                                    accept_label="結果を開く", alternate="削除…",
+                                    empty_message="保存済み結果はありません").show()
+        if choice is None:
+            return
+        key, delete = choice
+        if not delete:
+            self._start_saved_task("load", self._saved_results.load, key)
+        elif messagebox.askyesno("保存済み結果の削除", "選んだ保存済み結果を削除しますか？", parent=self.master):
+            self._start_saved_task("delete", self._saved_results.delete, key)
+
+    def show_search_timing(self) -> None:
+        if self._result_set is None:
+            return
+        current = self._result_set
+        summary = current.summary
+        labels = {
+            "discovery": "対象の探索・メタデータ取得", "index_candidates": "索引候補生成",
+            "index_read": "索引の確認・検索", "read": "Text等の読込・抽出",
+            "office": "Office読込・本文抽出", "pdf": "PDF読込・本文抽出（OCRを含む）",
+            "smb_copy": "SMBからのコピー", "ocr_render": "OCR画像化", "ocr": "OCR実行",
+            "ocr_cache_read": "OCRキャッシュ確認", "ocr_cache_maintenance": "OCRキャッシュ整理",
+            "index_write": "索引登録",
+        }
+        lines = [self._result_set_status(current), "", f"検索式  {current.config.query}",
+                 "検索場所  " + " / ".join(current.config.roots), "", summary.coverage.line(),
+                 "", f"実際の経過時間  {summary.elapsed:.2f}秒",
+                 "処理別の累計時間（並列処理・内訳の重複を含む）"]
+        lines.extend(f"{labels[key]}  {summary.timings[key]:.2f}秒" for key in labels if key in summary.timings)
+        messagebox.showinfo("検索時間と対象範囲", "\n".join(lines), parent=self.master)
 
     # ------------------------------------------------------------ actions
     def open_selected(self) -> None:
