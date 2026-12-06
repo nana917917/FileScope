@@ -12,7 +12,7 @@ import shutil
 import tempfile
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 
 from ..logging_setup import get_logger
@@ -55,7 +55,7 @@ class TempManager:
         return True, ""
 
     @contextmanager
-    def staged_copy(self, source: str, *, size: int, suffix: str = "", verify=None):
+    def staged_copy(self, source: str, *, size: int, suffix: str = "", verify=None, measure_copy=nullcontext):
         """Yield a local path for ``source``; the copy is removed afterwards."""
         allowed, reason = self.can_stage(size)
         if not allowed:
@@ -72,8 +72,9 @@ class TempManager:
         with self._lock:
             self.stats.files.add(temp_path)
         try:
-            before = stat_signature(source)
-            shutil.copyfile(source, temp_path)
+            before = stat_signature(source) if verify is not None else None
+            with measure_copy():
+                shutil.copyfile(source, temp_path)
             self.stats.created += 1
             with suppress(OSError):
                 self.stats.bytes_staged += os.path.getsize(temp_path)

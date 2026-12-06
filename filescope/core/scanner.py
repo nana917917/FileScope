@@ -7,6 +7,7 @@ on SMB, so enumeration only stats entries and records Windows attributes.
 from __future__ import annotations
 
 import os
+import stat
 import threading
 from collections.abc import Iterator
 
@@ -65,6 +66,9 @@ def iter_entries(
                         stack.append(item.path)
                         continue
                     entry = _make_entry(item, source_type, remote)
+                    if isinstance(entry, Issue):
+                        yield entry
+                        continue
                     if entry is None:
                         continue
                     produced += 1
@@ -90,12 +94,12 @@ def _is_reparse(item: os.DirEntry, parent: str) -> bool:
     return False
 
 
-def _make_entry(item: os.DirEntry, source_type: SourceType, remote: bool) -> FileEntry | None:
+def _make_entry(item: os.DirEntry, source_type: SourceType, remote: bool) -> FileEntry | Issue | None:
     try:
         info = item.stat(follow_symlinks=False)
-    except OSError:
-        return None
-    if not os.path.isfile(item.path):
+    except OSError as exc:
+        return Issue(path=item.path, code="scan-stat", message=str(exc), severity=Severity.WARN)
+    if not stat.S_ISREG(info.st_mode) and not os.path.isfile(item.path):
         return None
     attributes = int(getattr(info, "st_file_attributes", 0) or 0)
     cloud = (
@@ -110,5 +114,24 @@ def _make_entry(item: os.DirEntry, source_type: SourceType, remote: bool) -> Fil
         extension=extension_of(item.name),
         source_type=source_type,
         cloud_state=cloud,
+        attributes=attributes,
+    )
+
+
+
+def refresh_entry(path: str) -> FileEntry:
+    """Read current metadata for an explicit path without enumerating a folder."""
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise FileNotFoundError(path)
+    source_type = windows.classify_source(path)
+    attributes = int(getattr(info, "st_file_attributes", 0) or 0)
+    return FileEntry(
+        path=path,
+        size=info.st_size,
+        mtime_ns=info.st_mtime_ns,
+        extension=extension_of(path),
+        source_type=source_type,
+        cloud_state=CloudState.SMB if source_type is SourceType.SMB else windows.classify_cloud(path, attributes),
         attributes=attributes,
     )

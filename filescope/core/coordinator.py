@@ -19,7 +19,7 @@ import os
 import queue
 import threading
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 
 from ..config import ResourceLimits
@@ -36,6 +36,7 @@ from .matcher import MatchOptions, Outcome, QueryMatcher, RuntimeFlags
 from .models import (
     Chunk,
     ChunkKind,
+    CloudState,
     Coverage,
     FileEntry,
     FileKind,
@@ -148,7 +149,8 @@ class SearchSession:
         self._threads: list[threading.Thread] = []
         self._general_queue: queue.Queue = queue.Queue(maxsize=QUEUE_SIZE)
         self._pdf_queue: queue.Queue = queue.Queue(maxsize=256)
-        self._index_candidates: set[str] = set()
+        self._index_candidates: set[str] | None = None
+        self._timings: dict[str, float] = {}
         self._searcher: IndexSearcher | None = None
         self._session_started = 0.0
         self._last_progress = 0.0
@@ -225,15 +227,9 @@ class SearchSession:
     def cancel(self) -> None:
         self.cancel_event.set()
         self._pause_event.set()
-        # Wake idle workers so cancellation is prompt.
-        for _ in range(max(1, self.config.workers)):
-            with suppress(queue.Full):
-                self._general_queue.put_nowait(_SENTINEL)
-        with suppress(queue.Full):
-            self._pdf_queue.put_nowait(_SENTINEL)
 
     def set_paused(self, paused: bool) -> None:
-        if paused:
+        if paused and not self.cancel_event.is_set():
             self._pause_event.clear()
         else:
             self._pause_event.set()
@@ -258,6 +254,15 @@ class SearchSession:
         return self._issues
 
     # ------------------------------------------------------------ internals
+    @contextmanager
+    def _measure(self, stage: str):
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._timings[stage] = self._timings.get(stage, 0.0) + time.perf_counter() - start
+
     def _prepare_index_candidates(self) -> None:
         if self.database is None or self.matcher is None:
             return
@@ -265,11 +270,13 @@ class SearchSession:
             return
         try:
             searcher = IndexSearcher(self.database, self.matcher)
-            entries = searcher.candidate_files()
+            with self._measure("index_candidates"):
+                entries = searcher.candidate_files()
+                if entries is not None:
+                    self._index_candidates = {normalized_key(entry.path) for entry in entries}
         except Exception as exc:  # index problems must never stop a search
             log.warning("index candidate generation failed: %s", exc)
             return
-        self._index_candidates = {normalized_key(entry.path) for entry in entries}
 
     def _enumerate(self) -> None:
         try:
@@ -286,7 +293,7 @@ class SearchSession:
                 complete = True
                 with self._lock:
                     self._folders_scanned += 1
-                for item in iter_entries(
+                for item in self._discover(
                     root,
                     include_subfolders=self.config.include_subfolders,
                     cancel=self.cancel_event,
@@ -295,6 +302,7 @@ class SearchSession:
                         complete = False
                         break
                     if isinstance(item, Issue):
+                        complete = False
                         self._add_issue(item)
                         continue
                     key = normalized_key(item.path)
@@ -315,14 +323,26 @@ class SearchSession:
                         self._touch_progress()
                     self._dispatch(item)
                 self._cleanup_index(root, keys, complete=complete)
+        except Exception as exc:
+            log.exception("discovery failed")
+            self._add_issue(Issue("", "scan-dir", f"探索エラー: {type(exc).__name__}", Severity.ERROR))
         finally:
             with self._lock:
                 self._discovery_done = True
             self._touch_progress(force=True)
-            for _ in range(max(1, self.config.workers)):
-                self._general_queue.put(_SENTINEL)
-            self._pdf_queue.put(_SENTINEL)
-            self._pdf_queue.put(_SENTINEL)
+            if not self.cancel_event.is_set():
+                for _ in range(max(1, self.config.workers)):
+                    self._general_queue.put(_SENTINEL)
+                self._pdf_queue.put(_SENTINEL)
+
+    def _discover(self, root: str, **kwargs):
+        iterator = iter(iter_entries(root, **kwargs))
+        while True:
+            with self._measure("discovery"):
+                item = next(iterator, None)
+            if item is None:
+                return
+            yield item
 
     def _dispatch(self, entry: FileEntry) -> None:
         kind = classify_kind(entry.extension)
@@ -351,7 +371,7 @@ class SearchSession:
                 self._general_queue.task_done()
                 return
             try:
-                self._pause_event.wait(timeout=0.5)
+                self._pause_event.wait()
                 if self.cancel_event.is_set():
                     continue
                 self._process(item)
@@ -380,7 +400,7 @@ class SearchSession:
                 self._pdf_queue.task_done()
                 return
             try:
-                self._pause_event.wait(timeout=0.5)
+                self._pause_event.wait()
                 if self.cancel_event.is_set():
                     continue
                 self._process(item)
@@ -418,6 +438,11 @@ class SearchSession:
             with self._lock:
                 self.coverage.skipped_type += 1
             return
+        initial = self.matcher.make_state(entry, flags=self._flags(entry))
+        if not initial.can_still_match():
+            with self._lock:
+                self.coverage.scanned += 1
+            return
         if entry.size > self._size_limit(kind):
             with self._lock:
                 self.coverage.skipped_size += 1
@@ -439,30 +464,17 @@ class SearchSession:
 
         key = normalized_key(entry.path)
         indexed = False
-        if self.database is not None:
-            # Serialised for the same reason as the verdict below: concurrent
-            # sqlite3 fetches from several threads cost far more CPU and wall
-            # time than the same fetches run one after another.
-            with self._index_lock:
+        if self.database is not None and self.config.mode != "full":
+            with self._index_lock, self._measure("index_read"):
                 indexed = self._indexed_and_current(entry)
-        decision = onedrive.decide(
-            entry,
-            mode=self.config.mode,
-            policy=self.config.online_files_policy,
-            indexed=indexed and key in self._index_candidates,
+        explicitly_skipped = (
+            entry.cloud_state is CloudState.ONLINE_ONLY
+            and (self.config.online_files_policy == "skip"
+                 or (self.config.mode == "fast" and self.config.online_files_policy == "auto"))
         )
-        if not decision.read_content:
-            with self._lock:
-                self.coverage.skipped_online += 1
-                self.coverage.scanned += 1
-            if decision.reason:
-                self._add_issue(
-                    Issue(path=entry.path, code="online-only", message=decision.reason, severity=Severity.SKIP)
-                )
-            return
 
-        if indexed and self.config.mode != "full":
-            if not self._index_candidates or key not in self._index_candidates:
+        if indexed and not explicitly_skipped:
+            if self._index_candidates is not None and key not in self._index_candidates:
                 # The index already proves this file cannot match this query.
                 with self._lock:
                     self.coverage.indexed += 1
@@ -476,7 +488,8 @@ class SearchSession:
                 with self._lock:
                     self._index_active = True
                 try:
-                    handled, pending = self._evaluate_from_index(entry, kind)
+                    with self._measure("index_read"):
+                        handled, pending = self._evaluate_from_index(entry, kind)
                 finally:
                     with self._lock:
                         self._index_active = False
@@ -486,6 +499,17 @@ class SearchSession:
                 if pending is not None:
                     self._publish_result(pending)
                 return
+
+        decision = onedrive.decide(entry, mode=self.config.mode, policy=self.config.online_files_policy)
+        if not decision.read_content:
+            with self._lock:
+                self.coverage.skipped_online += 1
+                self.coverage.scanned += 1
+            if decision.reason:
+                self._add_issue(
+                    Issue(path=entry.path, code="online-only", message=decision.reason, severity=Severity.SKIP)
+                )
+            return
 
         self._read_and_match(entry, kind)
 
@@ -510,6 +534,7 @@ class SearchSession:
             include_archives=self.config.include_archives,
             ocr_cache=self.ocr_cache,
             ocr_available=self.ocr_available,
+            measure=self._measure,
         )
 
     def _indexed_and_current(self, entry: FileEntry) -> bool:
@@ -539,11 +564,11 @@ class SearchSession:
         except Exception as exc:
             log.warning("index evaluation failed for %s: %s", entry.path, exc)
             return False, None
+        if evaluated is None:
+            return False, None
         with self._lock:
             self.coverage.indexed += 1
             self.coverage.scanned += 1
-        if evaluated is None:
-            return True, None
         outcome, state = evaluated
         result = None
         if outcome is Outcome.ACCEPT:
@@ -570,111 +595,88 @@ class SearchSession:
                 self._pdf_active = False
 
     def _read_and_match_inner(self, entry: FileEntry, kind: FileKind) -> None:
-        indexing = self.database is not None and self.config.mode != "fast"
-        state = self.matcher.make_state(entry, flags=self._flags(entry))
-        buffered: list[Chunk] | None = [] if indexing else None
-        ocr_pages = 0
-        warnings: list[Issue] = []
-        truncated = False
-        stopped_early = False
-        extraction_ran = False
-        partial_hits = False
-
-        def emit(chunk: Chunk) -> None:
-            outcome = state.feed(chunk)
-            if buffered is not None:
-                buffered.append(chunk)
+        indexing = (
+            self.database is not None and self.config.mode != "fast"
+            and not self.database.capacity_reached
+        )
+        for attempt in range(2):
+            before = tempfiles.stat_signature(entry.path)
+            if before == (-1, -1):
+                break
+            entry = replace(entry, size=before[0], mtime_ns=before[1])
+            if entry.size > self._size_limit(kind):
+                self._process_file(entry)
                 return
-            if outcome in (Outcome.ACCEPT, Outcome.REJECT):
-                raise StopExtraction("decided")
+            state = self.matcher.make_state(entry, flags=self._flags(entry))
+            if not state.can_still_match():
+                with self._lock:
+                    self.coverage.scanned += 1
+                return
+            buffered: list[Chunk] | None = [] if indexing else None
+            pending_ocr: list[tuple] = []
+            options = replace(self._extract_options(), ocr_cache_write=lambda *args, pending=pending_ocr: pending.append(args))
+            partial_hits = False
+            result = None
 
-        sink = Sink(emit, self.cancel_event)
-        # Name/path chunks are always produced; the matcher decides whether they
-        # count. That keeps index and direct results identical when the option
-        # is toggled (the index always stores these two cheap chunks).
-        try:
-            self._feed_name_and_path(sink, entry)
-            if buffered is None and state.finish() is Outcome.ACCEPT:
-                stopped_early = True
-                partial_hits = True
-        except StopExtraction:
-            stopped_early = True
+            def emit(chunk: Chunk, state=state, buffered=buffered) -> None:
+                outcome = state.feed(chunk)
+                if buffered is not None:
+                    buffered.append(chunk)
+                elif outcome in (Outcome.ACCEPT, Outcome.REJECT):
+                    raise StopExtraction("decided")
 
-        if not stopped_early:
-            options = self._extract_options()
-            attempts = 0
-            while True:
-                attempts += 1
-                before = tempfiles.stat_signature(entry.path)
-                extraction_ran = True
-                try:
-                    chunks_before = sink.count
-                    result = self._extract(entry, options, sink)
-                except StopExtraction:
-                    stopped_early = True
+            sink = Sink(emit, self.cancel_event)
+            body_started = False
+            try:
+                self._feed_name_and_path(sink, entry)
+                if buffered is None and not self.matcher.requires_eof and state.finish() is Outcome.ACCEPT:
                     partial_hits = True
-                    break
-                ocr_pages += getattr(result, "ocr_pages", 0)
-                warnings.extend(getattr(result, "warnings", []))
-                truncated = bool(getattr(result, "truncated", False))
-                if getattr(result, "skipped", False) and sink.count == chunks_before:
-                    # Nothing usable (unsupported/undecodable): report and stop.
-                    if result.reason:
-                        warnings.append(
-                            Issue(
-                                path=entry.path,
-                                code="extract-skip",
-                                message=result.reason,
-                                severity=Severity.SKIP,
-                            )
-                        )
-                    if buffered is not None and self.database is not None:
-                        # Remember the file exists so metadata-only queries and
-                        # deletion cleanup stay accurate. ``empty`` rows are
-                        # re-extracted on every search, so the index can never
-                        # claim "no content" for a file that was not readable.
-                        self._store_index(entry, buffered, truncated, status="empty")
-                    self._store_issue_list(warnings)
-                    with self._lock:
-                        self.coverage.scanned += 1
+                else:
+                    body_started = True
+                    result = self._extract(entry, options, sink)
+            except StopExtraction:
+                if self.cancel_event.is_set():
                     return
-                after = tempfiles.stat_signature(entry.path)
-                if before == after or attempts >= 2:
-                    if before != after:
-                        warnings.append(
-                            Issue(
-                                path=entry.path,
-                                code="file-changed",
-                                message="検索中にファイルが更新されました（結果は最後の読み込み時点）",
-                                severity=Severity.WARN,
-                            )
-                        )
-                    break
-                warnings.append(
-                    Issue(
-                        path=entry.path,
-                        code="file-changed-retry",
-                        message="読み込み中にファイルが更新されたため1回だけ再試行します",
-                        severity=Severity.WARN,
-                    )
-                )
+                partial_hits = True
 
-        outcome = state.finish()
-        if partial_hits:
-            # JIT stopped before end of file: the hit count is a lower bound and
-            # more evidence can be produced on demand (phase 2).
-            state.hit_count_exact = False
-        with self._lock:
-            self.coverage.scanned += 1
-            if extraction_ran:
-                self.coverage.read += 1
+            if before != tempfiles.stat_signature(entry.path):
+                if attempt == 0:
+                    continue
+                break
+            if self.cancel_event.is_set():
+                return
+
+            ocr_pages = result.ocr_pages if result is not None else 0
+            warnings = list(result.warnings) if result is not None else []
+            incomplete = bool(result and (result.truncated or result.skipped or warnings))
+            if result is not None and result.skipped and result.reason and not warnings:
+                warnings.append(Issue(entry.path, "extract-skip", result.reason, Severity.SKIP))
+            if result is not None and result.truncated and not warnings:
+                warnings.append(Issue(entry.path, "extract-limit", "抽出上限まで確認しました"))
+            if self.ocr_cache is not None:
+                for args in pending_ocr:
+                    self.ocr_cache.put(*args)
+            with self._lock:
+                self.coverage.scanned += 1
+                self.coverage.read += int(result is not None or body_started)
                 self.coverage.ocr_pages += ocr_pages
-        if buffered and self.database is not None:
-            self._store_index(entry, buffered, truncated)
-        self._store_issue_list(warnings)
-        if outcome is Outcome.ACCEPT:
-            self._emit_result(entry, kind, state, from_index=False, ocr_pages=ocr_pages)
-        self._touch_progress()
+            if buffered and not incomplete:
+                self._store_index(entry, buffered, False)
+            elif buffered and result is not None and result.skipped:
+                self._store_index(entry, buffered, False, status="empty")
+            self._store_issue_list(warnings)
+            # A partial read cannot prove conditions such as NOT or ocr:false.
+            if incomplete and (self.matcher.requires_eof or (result and result.skipped)):
+                return
+            if partial_hits or incomplete or (not self.matcher.requires_eof and state.hit_count > 0):
+                state.hit_count_exact = False
+            if state.finish() is Outcome.ACCEPT:
+                self._emit_result(entry, kind, state, from_index=False, ocr_pages=ocr_pages)
+            return
+
+        self._add_issue(Issue(
+            entry.path, "file-changed", "ファイルが更新されたかアクセスできなくなったため、本文を確認できませんでした"
+        ))
 
     def _feed_name_and_path(self, sink: Sink, entry: FileEntry) -> None:
         sink.add(Chunk(text=entry.name, kind=ChunkKind.NAME, location="ファイル名"))
@@ -688,9 +690,15 @@ class SearchSession:
             and remote
             and ext not in (".txt", ".csv", ".tsv", ".log", ".md")
         )
+        stage_name = "pdf" if ext == ".pdf" else (
+            "office" if classify_kind(ext) in (FileKind.EXCEL, FileKind.WORD, FileKind.POWERPOINT) else "read"
+        )
         if not stage:
-            return extract(entry, entry.path, sink, options)
-        with self._temp.staged_copy(entry.path, size=entry.size, suffix=ext) as local_path:
+            with self._measure(stage_name):
+                return extract(entry, entry.path, sink, options)
+        with self._temp.staged_copy(
+            entry.path, size=entry.size, suffix=ext, measure_copy=lambda: self._measure("smb_copy")
+        ) as local_path, self._measure(stage_name):
             return extract(entry, local_path, sink, options)
 
     def _store_index(
@@ -699,19 +707,21 @@ class SearchSession:
         if self.database is None:
             return
         try:
-            self.database.store_file(
-                entry,
-                chunks,
-                ocr_language=self.config.ocr_languages,
-                status=status,
-                truncated=truncated,
-            )
+            with self._measure("index_write"):
+                self.database.store_file(
+                    entry,
+                    chunks,
+                    ocr_language=self.config.ocr_languages,
+                    status=status,
+                    truncated=truncated,
+                )
         except Exception as exc:
             log.warning("index update failed for %s: %s", entry.path, exc)
 
     def _cleanup_index(self, root: str, discovered: set[str], *, complete: bool) -> None:
         """Delete index rows for files that no longer exist (spec section 15)."""
-        if self.database is None or not complete or self.cancel_event.is_set():
+        if (self.database is None or not complete or self.cancel_event.is_set()
+                or not self.config.include_subfolders):
             return
         if not discovered:
             return
@@ -783,12 +793,14 @@ class SearchSession:
                     severity=Severity.WARN,
                 )
             )
-            self.cancel_event.set()
+            self.cancel()
             return
         self._push(events.ResultAdded(result=result))
 
     def _add_issue(self, issue: Issue) -> None:
         with self._lock:
+            if issue.severity is Severity.SKIP and issue.code not in ("online-only", "size-limit"):
+                self.coverage.warnings += 1
             if issue.severity is Severity.ERROR:
                 self.coverage.errors += 1
             elif issue.severity is Severity.WARN:
@@ -872,8 +884,9 @@ class SearchSession:
 
     def _finalize(self) -> None:
         self._temp.cleanup()
-        if self.ocr_cache is not None:
-            self.ocr_cache.trim()
+        if self.ocr_cache is not None and self.ocr_cache.size_bytes() > self.ocr_cache.max_bytes > 0:
+            with self._measure("ocr_cache_maintenance"):
+                self.ocr_cache.trim()
         with self._lock:
             self.coverage.cancelled = self.cancel_event.is_set()
             self.coverage.elapsed_seconds = time.time() - (self._session_started or time.time())
@@ -898,6 +911,7 @@ class SearchSession:
             truncated=coverage.hits >= self.config.max_results,
             index_used=bool(self.database is not None and coverage.indexed),
             index_coverage=index_coverage,
+            timings=dict(self._timings),
         )
         self.summary = summary
         self._push(events.CoverageChanged(coverage=coverage, index_coverage=index_coverage))

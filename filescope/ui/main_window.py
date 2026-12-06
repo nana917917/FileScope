@@ -1109,6 +1109,7 @@ class MainWindow(ttk.Frame):
         matcher = self.session.matcher if self.session is not None else None
         self.preview.show(
             result, config, search_text=self.state.query,
+            ocr_cache=self.ocr_cache, ocr_available=self.ocr_status.ready,
             on_chunks=lambda item, chunks: self._on_preview_chunks(item, chunks, generation, matcher),
         )
 
@@ -1123,8 +1124,8 @@ class MainWindow(ttk.Frame):
             return
         if matcher is None:
             return
-        from ..core.matcher import Outcome
-        from ..core.models import FileEntry
+        from ..core.matcher import Outcome, RuntimeFlags
+        from ..core.models import Chunk, ChunkKind, FileEntry
 
         entry = FileEntry(
             path=result.path,
@@ -1134,7 +1135,11 @@ class MainWindow(ttk.Frame):
             source_type=result.source_type,
             cloud_state=result.cloud_state,
         )
-        state = matcher.make_state(entry, name=result.name, directory=result.directory)
+        state = matcher.make_state(entry, count_all=True,
+                                   flags=RuntimeFlags(confirmed=result.confirmed, roots=self._result_roots)
+                                   if hasattr(self, "_result_roots") else None)
+        state.feed(Chunk(result.name, ChunkKind.NAME, "ファイル名"))
+        state.feed(Chunk(result.directory, ChunkKind.PATH, "フォルダ"))
         for chunk in chunks:
             state.feed(chunk)
         if state.finish() is Outcome.ACCEPT:

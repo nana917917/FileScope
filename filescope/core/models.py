@@ -289,6 +289,8 @@ class Summary:
     index_used: bool = False
     index_coverage: tuple[int, int] = (0, 0)   # indexed files / known files
 
+    timings: dict[str, float] = field(default_factory=dict)
+
     @property
     def elapsed(self) -> float:
         return max(0.0, self.finished_at - self.started_at)

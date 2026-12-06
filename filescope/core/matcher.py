@@ -229,6 +229,7 @@ class QueryMatcher:
         name: str = "",
         directory: str = "",
         flags: RuntimeFlags | None = None,
+        count_all: bool = False,
     ) -> FileMatchState:
         return FileMatchState(
             matcher=self,
@@ -236,6 +237,7 @@ class QueryMatcher:
             name=name or os.path.basename(entry.path),
             directory=directory or os.path.dirname(entry.path),
             flags=flags or RuntimeFlags(),
+            count_all=count_all,
         )
 
 
@@ -315,6 +317,7 @@ class FileMatchState:
     name: str = ""
     directory: str = ""
     flags: RuntimeFlags = field(default_factory=RuntimeFlags)
+    count_all: bool = False
 
     _present: set[str] = field(default_factory=set, init=False)
     _satisfied_near: set[int] = field(default_factory=set, init=False)
@@ -348,7 +351,7 @@ class FileMatchState:
         # Queries that must read to EOF keep exact occurrence counts; JIT
         # queries only need "this term was seen", so already-found terms are not
         # scanned again (their count is already reported as a lower bound).
-        rescan_found = self.matcher.requires_eof
+        rescan_found = self.matcher.requires_eof or self.count_all
         changed = False
         matched_here = False
         seen_here: set[int] | None = None
@@ -430,6 +433,9 @@ class FileMatchState:
         if not self._can_still_match(self.matcher.root):
             return Outcome.REJECT
         return Outcome.PENDING
+
+    def can_still_match(self) -> bool:
+        return self._can_still_match(self.matcher.root)
 
     def finish(self) -> Outcome:
         if self.matcher.root is None:

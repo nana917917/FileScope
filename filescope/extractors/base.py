@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -23,6 +24,8 @@ class ExtractOptions:
     ocr_cache: object | None = None
     ocr_available: bool = False
     archive_depth: int = 0
+    ocr_cache_write: Callable | None = None
+    measure: Callable = lambda _stage: nullcontext()
 
 
 @dataclass

@@ -93,6 +93,7 @@ class IndexDatabase:
         directory = os.path.dirname(self.path)
         if directory:
             os.makedirs(directory, exist_ok=True)
+        existed = os.path.isfile(self.path)
         try:
             connection = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
             connection.execute("PRAGMA journal_mode=WAL")
@@ -101,7 +102,16 @@ class IndexDatabase:
             self._fts5, self._trigram = schema.fts_available(connection)
             if not self._fts5:
                 raise IndexUnavailable("このSQLiteにはFTS5がありません")
+            definitions = dict(connection.execute(
+                "SELECT name, sql FROM sqlite_master WHERE name IN ('files', 'chunks_fts', 'chunks_fts_part')"
+            ))
             schema.create_schema(connection, trigram=self._trigram)
+            self.candidate_trigram = self._trigram and (
+                "files" not in definitions or all(
+                    "tokenize='trigram'" in (definitions.get(table) or "").lower()
+                    for table in ("chunks_fts", "chunks_fts_part")
+                )
+            )
             self._check_integrity(connection)
             connection.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
@@ -115,6 +125,8 @@ class IndexDatabase:
         except sqlite3.DatabaseError as exc:
             raise IndexUnavailable(f"インデックスを読み込めません: {exc}") from exc
         self._connection = connection
+        if existed:
+            self._enforce_capacity()
         return connection
 
     @staticmethod
@@ -160,7 +172,7 @@ class IndexDatabase:
         if row is None:
             return True
         size, mtime_ns, extractor_version, ocr_version, stored_language, status = row
-        if str(status) in ("skipped", "too_large", "empty"):
+        if str(status) != "ok":
             # Unsupported/oversized files are never served from the index.
             return True
         return (
@@ -189,6 +201,8 @@ class IndexDatabase:
         total_chars = 0
         limit_hit = False
         for index, chunk in enumerate(chunks):
+            if len(chunk.text) > MAX_CHUNK_CHARS:
+                status = "partial"
             text = chunk.text[:MAX_CHUNK_CHARS]
             if total_chars + len(text) > MAX_FILE_CHARS:
                 limit_hit = True

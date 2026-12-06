@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -45,36 +46,37 @@ def test_stale_preview_result_is_dropped(tk_session_root, tmp_path) -> None:
     pane = PreviewPane(root)
     config = UiState(root=str(tmp_path)).to_config(Settings())
     slow = make_result(tmp_path, "slow.txt")
+    skipped = make_result(tmp_path, "skipped.txt")
     fast = make_result(tmp_path, "fast.txt")
+    started = threading.Event()
+    calls = []
 
-    def build_slow(_entry, _options, _chunks):
-        time.sleep(0.5)
-        return PreviewContent(title="slow.txt", lines=["slow content"], locations=["1行"])
+    def build(entry, _options, _chunks, _cancel):
+        calls.append(entry.name)
+        if entry.name == slow.name:
+            started.set()
+            time.sleep(0.5)
+        return PreviewContent(title=entry.name, lines=[entry.name + " body"], locations=["1行"])
 
-    def build_fast(_entry, _options, _chunks):
-        return PreviewContent(title="fast.txt", lines=["fast content"], locations=["1行"])
-
-    pane._build = build_slow  # type: ignore[method-assign]
+    pane._build = build
     pane.show(slow, config)
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        root.update()
-        if "slow content" in pane.text.get("1.0", "end"):
-            break
-        time.sleep(0.05)
-    assert "slow content" in pane.text.get("1.0", "end")
-
-    pane._build = build_fast  # type: ignore[method-assign]
+    assert pane._worker is None
+    pane.set_view("text")
+    assert started.wait(2)
+    pane.show(skipped, config)
+    pane.set_view("text")
     pane.show(fast, config)
-    pane._build = build_slow  # type: ignore[method-assign]
+    pane.set_view("text")
     deadline = time.time() + 5
     while time.time() < deadline:
         root.update()
-        if "fast content" in pane.text.get("1.0", "end"):
+        if "fast.txt body" in pane.text.get("1.0", "end"):
             break
         time.sleep(0.05)
-    assert "fast content" in pane.text.get("1.0", "end")
+    assert "fast.txt body" in pane.text.get("1.0", "end")
     assert pane.title_var.get() == "fast.txt"
+    assert calls == ["slow.txt", "fast.txt"]
+    pane.stop()
     pane.destroy()
 
 
@@ -125,7 +127,6 @@ def test_stale_phase2_cannot_update_new_search(tmp_path):
 
 def test_issue_open_runs_off_ui_thread_and_returns_failure(monkeypatch):
     import queue
-    import threading
     from types import SimpleNamespace
 
     from filescope.ui.main_window import MainWindow

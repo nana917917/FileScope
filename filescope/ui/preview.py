@@ -13,11 +13,13 @@ import queue
 import threading
 import tkinter as tk
 from collections import OrderedDict
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from tkinter import ttk
 
-from ..core.models import CloudState, FileEntry, FileKind, FileResult
+from ..core.models import ChunkKind, CloudState, FileEntry, FileKind, FileResult
+from ..core.scanner import refresh_entry
+from ..errors import StopExtraction
 from ..extractors import extract
 from ..extractors.base import ExtractOptions, Sink
 from ..logging_setup import get_logger
@@ -26,6 +28,8 @@ log = get_logger("preview")
 
 MAX_PREVIEW_CHARS = 40_000
 MAX_PREVIEW_HIGHLIGHTS = 1_000
+MAX_PREVIEW_SCAN_CHARS = 8_000_000
+MAX_PREVIEW_SCAN_CHUNKS = 50_000
 CACHE_LIMIT = 8
 MAX_PIXELS = 12_000_000          # one page stays well under ~48MB
 PAGE_CACHE_LIMIT = 3
@@ -39,6 +43,8 @@ class PreviewContent:
     locations: list[str] = field(default_factory=list)
     note: str = ""
     pages: int = 0
+    complete: bool = False
+    reusable: bool = False
 
 
 class PreviewPane(ttk.Frame):
@@ -46,7 +52,7 @@ class PreviewPane(ttk.Frame):
         super().__init__(master)
         self.on_status = on_status
         self._cache: OrderedDict[tuple, PreviewContent] = OrderedDict()
-        self._page_cache: OrderedDict[tuple[str, int, int], object] = OrderedDict()
+        self._page_cache: OrderedDict[tuple, tuple[object, int]] = OrderedDict()
         self._match_indexes: list[str] = []
         self._match_index = 0
         self._token = 0
@@ -61,7 +67,12 @@ class PreviewPane(ttk.Frame):
         self._pages = 0
         self._zoom = 1.0
         self._photo = None
-        self._page_job = 0
+        self._requested_page = None
+        self._next_job = None
+        self._worker: threading.Thread | None = None
+        self._cancel_load = threading.Event()
+        self._ocr_cache = None
+        self._ocr_available = False
 
         self._on_open = on_open
         self._body_preview = None
@@ -148,36 +159,42 @@ class PreviewPane(ttk.Frame):
         self.image_frame.pack_forget()
 
     # ------------------------------------------------------------- public
-    def show(self, result: FileResult, config, *, search_text: str = "", on_chunks=None) -> None:
+    def show(self, result: FileResult, config, *, search_text: str = "", on_chunks=None,
+             ocr_cache=None, ocr_available: bool = False) -> None:
+        self._invalidate()
         self._current = result
         self._config = config
         self._search_text = search_text
         self._on_chunks = on_chunks
+        self._ocr_cache = ocr_cache
+        self._ocr_available = ocr_available
         self._body_preview = None
-        self._view = "evidence" if result.evidence else "text"
-        self.view_choice.set(self._view)
-        self.view_bar.pack_forget()
+        self._view = "evidence"
+        self.view_choice.set("evidence")
         self._show_text_view()
-        self._token += 1
-        token = self._token
-        key = (result.path, result.mtime_ns)
-        cached = self._cache.get(key)
-        if cached is not None:
-            self._cache.move_to_end(key)
-            self._body_preview = cached
-            self._render_selected()
-            return
         self._render_selected()
-        options = self._extract_options(config)
-        threading.Thread(
-            target=self._load,
-            args=(token, key, self._entry_for(result), options, on_chunks, result),
-            name="filescope-preview",
-            daemon=True,
-        ).start()
+
+    def _invalidate(self) -> None:
+        self._token += 1
+        self._requested_page = None
+        self._next_job = None
+        self._cancel_load.set()
+        self._cancel_load = threading.Event()
+
+    def _schedule_load(self, target, *args) -> None:
+        self._next_job = target, args
+        self._launch_latest()
+
+    def _launch_latest(self) -> None:
+        if self._next_job is None or (self._worker is not None and self._worker.is_alive()):
+            return
+        target, args = self._next_job
+        self._next_job = None
+        self._worker = threading.Thread(target=target, args=args, name="filescope-preview", daemon=True)
+        self._worker.start()
 
     def clear(self) -> None:
-        self._token += 1
+        self._invalidate()
         self._current = None
         self._body_preview = None
         self._match_indexes = []
@@ -201,23 +218,27 @@ class PreviewPane(ttk.Frame):
 
     def stop(self) -> None:
         """Cancel pending timers so shutdown stays quiet."""
+        self._invalidate()
         with suppress(tk.TclError):
             self.after_cancel(self._poll_job)
-            if self._page_job:
-                self.after_cancel(self._page_job)
 
     # ------------------------------------------------------------ page view
     def set_view(self, view: str) -> None:
-        if view == "image" and (not self._current or self._pages <= 0):
+        if self._current is None:
             return
+        self._invalidate()
         self._view = view
         self.view_choice.set(view)
         if view == "image":
             self._show_image_view()
             self._request_page()
-        else:
-            self._show_text_view()
-            self._render_selected()
+            return
+        self._show_text_view()
+        if view == "text":
+            self._body_preview = None
+        self._render_selected()
+        if view == "text":
+            self._request_body()
 
     def _show_text_view(self) -> None:
         self.image_frame.pack_forget()
@@ -250,7 +271,8 @@ class PreviewPane(ttk.Frame):
         if self._pages > 0 and self._current and self._current.file_kind is FileKind.PDF:
             current_frame = self.image_frame if self.image_frame.winfo_manager() else self.text_frame
             self.view_bar.pack(fill="x", padx=4, pady=(2, 2), before=current_frame)
-            self.page_var.set(f"{self._page} / {self._pages}ページ")
+            total = f" / {self._pages}" if self._view == "image" else ""
+            self.page_var.set(f"{self._page}{total}ページ")
             self.zoom_var.set(f"{self._zoom * 100:.0f}%")
             self.page_prev.configure(state="normal" if self._page > 1 else "disabled")
             self.page_next.configure(state="normal" if self._page < self._pages else "disabled")
@@ -264,13 +286,7 @@ class PreviewPane(ttk.Frame):
             return False
         if self._current.cloud_state is not CloudState.ONLINE_ONLY:
             return True
-        from ..platform import onedrive
-
-        policy = getattr(self._config, "online_files_policy", "auto")
-        mode = getattr(self._config, "mode", "standard")
-        return onedrive.decide(
-            self._entry_for(self._current), mode=mode, policy=policy
-        ).read_content
+        return self._config.online_files_policy == "fetch"
 
     def _request_page(self) -> None:
         if self._current is None or self._pages <= 0:
@@ -278,52 +294,39 @@ class PreviewPane(ttk.Frame):
         if not self._pdf_renderable():
             self._draw_note("オンライン専用ファイルのため画像表示は行いません（検索時の取得設定に従います）")
             return
-        if self._page_job:
-            with suppress(tk.TclError):
-                self.after_cancel(self._page_job)
-            self._page_job = 0
-        key = (self._current.path, self._page, int(self._zoom * 100))
-        cached = self._page_cache.get(key)
-        if cached is not None:
-            self._page_cache.move_to_end(key)
-            self._show_photo(cached)
-            return
+        result = self._current
+        key = (result.path, result.size, result.mtime_ns, self._page, self._zoom)
+        self._requested_page = key
         self._draw_note("ページを読み込んでいます…")
-        threading.Thread(
-            target=self._render_page,
-            args=(self._token, key, self._current.path, self._page, self._zoom),
-            name="filescope-pdf-page",
-            daemon=True,
-        ).start()
+        self._schedule_load(
+            self._render_page, self._token, key, self._entry_for(result), self._page, self._zoom,
+            self._config.online_files_policy, self._cache_value(self._page_cache, key),
+        )
 
-    def _render_page(self, token: int, key: tuple, path: str, page: int, zoom: float) -> None:
+    def _render_page(self, token, key, entry, page, zoom, policy, cached) -> None:
         try:
-            import pypdfium2 as pdfium
+            self._verify_entry(entry, policy)
+            if cached is not None:
+                image, pages = cached
+            else:
+                import pypdfium2 as pdfium
 
-            document = pdfium.PdfDocument(path)
-            try:
-                pdf_page = document[page - 1]
-                try:
-                    bitmap = pdf_page.render(scale=zoom * 1.5)
-                    try:
-                        image = bitmap.to_pil()
-                    finally:
-                        bitmap.close()
-                finally:
-                    pdf_page.close()
-            finally:
-                document.close()
-            if image.width * image.height > MAX_PIXELS:
-                ratio = (MAX_PIXELS / (image.width * image.height)) ** 0.5
-                image = image.resize(
-                    (max(1, int(image.width * ratio)), max(1, int(image.height * ratio)))
-                )
-        except Exception as exc:  # rendering must never break the pane
-            self._pending_pages.put(
-                (token, key, None, f"ページ画像を作成できませんでした（{type(exc).__name__}）")
-            )
-            return
-        self._pending_pages.put((token, key, image, ""))
+                from ..extractors.pdf import pdfium_lock
+
+                with pdfium_lock, pdfium.PdfDocument(entry.path) as document:
+                    pages = len(document)
+                    with closing(document[page - 1]) as pdf_page, closing(pdf_page.render(scale=zoom * 1.5)) as bitmap:
+                        image = bitmap.to_pil().copy()
+                if image.width * image.height > MAX_PIXELS:
+                    ratio = (MAX_PIXELS / (image.width * image.height)) ** 0.5
+                    image = image.resize((max(1, int(image.width * ratio)), max(1, int(image.height * ratio))))
+                self._verify_entry(entry, policy)
+        except (OSError, ValueError) as exc:
+            self._pending_pages.put((token, key, None, 0, str(exc)))
+        except Exception as exc:
+            self._pending_pages.put((token, key, None, 0, f"ページ画像を作成できませんでした（{type(exc).__name__}）"))
+        else:
+            self._pending_pages.put((token, key, image, pages, ""))
 
     def _show_photo(self, image) -> None:
         from PIL import ImageTk
@@ -352,25 +355,71 @@ class PreviewPane(ttk.Frame):
             cloud_state=result.cloud_state,
         )
 
-    def _extract_options(self, config) -> ExtractOptions:
-        return ExtractOptions(
+    @staticmethod
+    def _cache_value(cache, key):
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+    def _verify_entry(self, entry: FileEntry, policy: str) -> None:
+        current = refresh_entry(entry.path)
+        if (current.size, current.mtime_ns) != (entry.size, entry.mtime_ns):
+            raise ValueError("検索時からファイルが更新されています。再検索して確認してください。")
+        if current.cloud_state is CloudState.ONLINE_ONLY and policy != "fetch":
+            raise ValueError("オンライン専用ファイルです。取得設定を確認してください。")
+
+    def _request_body(self) -> None:
+        config = self._config
+        result = self._current
+        options = ExtractOptions(
             limits=config.limits,
-            ocr_mode=config.pdf_ocr_mode,
+            ocr_mode="off" if config.mode == "fast" and not result.from_index else config.pdf_ocr_mode,
             ocr_languages=config.ocr_languages,
             search_formula=config.search_formula,
             include_archives=config.include_archives,
+            ocr_cache=self._ocr_cache,
+            ocr_available=self._ocr_available,
+        )
+        key = (result.path, result.size, result.mtime_ns, options.ocr_mode, options.ocr_languages,
+               options.search_formula, options.include_archives, repr(options.limits), options.ocr_available)
+        cached = self._cache_value(self._cache, key) if result.hit_count_exact or not self._on_chunks else None
+        self._schedule_load(
+            self._load, self._token, key, self._entry_for(result), options, self._on_chunks,
+            result, config.online_files_policy, cached, self._cancel_load,
         )
 
-    def _load(self, token: int, key: tuple, entry: FileEntry, options: ExtractOptions, on_chunks, result) -> None:
+    def _load(self, token, key, entry, options, on_chunks, result, policy, cached, cancel) -> None:
         chunks: list = []
-        content = self._build(entry, options, chunks)
-        if on_chunks is not None and chunks:
-            # Phase 2 of JIT: the file was read in full for the preview, so the
-            # caller can replace the early-accept hit count with the exact one.
+        ocr_writes: list[tuple] = []
+        try:
+            self._verify_entry(entry, policy)
+            if cancel.is_set():
+                return
+            content = cached
+            if content is None:
+                from dataclasses import replace
+
+                options = replace(options, ocr_cache_write=lambda *args: ocr_writes.append(args))
+                content = self._build(entry, options, chunks, cancel)
+                self._verify_entry(entry, policy)
+                if options.ocr_cache is not None:
+                    for args in ocr_writes:
+                        options.ocr_cache.put(*args)
+        except OSError:
+            content = PreviewContent(result.name, note="原本が見つからないか、アクセスできません。")
+        except ValueError as exc:
+            content = PreviewContent(result.name, note=str(exc))
+        except Exception as exc:
+            log.debug("preview failed: %s", type(exc).__name__)
+            content = PreviewContent(result.name, note="本文を読み込めませんでした。")
+        if cancel.is_set():
+            return
+        if on_chunks is not None and content.complete and chunks:
             try:
                 on_chunks(result, chunks)
             except Exception as exc:
-                log.debug("preview callback failed: %s", exc)
+                log.debug("preview callback failed: %s", type(exc).__name__)
         self._pending.put((token, key, content))
 
     def _poll_pending(self) -> None:
@@ -382,38 +431,31 @@ class PreviewPane(ttk.Frame):
             self._apply(token, key, content)
         while True:
             try:
-                token, key, image, error = self._pending_pages.get_nowait()
+                token, key, image, pages, error = self._pending_pages.get_nowait()
             except queue.Empty:
                 break
-            if token != self._token:
+            if token != self._token or key != self._requested_page or self._view != "image":
                 continue
             if error:
                 self._draw_note(error)
                 continue
-            self._page_cache[key] = image
+            self._pages = pages
+            self._update_page_controls()
+            self._page_cache[key] = image, pages
             while len(self._page_cache) > PAGE_CACHE_LIMIT:
                 self._page_cache.popitem(last=False)
-            if self._view == "image":
-                self._show_photo(image)
-        self._poll_job = self.after(120, self._poll_pending)
+            self._show_photo(image)
+        self._launch_latest()
+        self._poll_job = self.after(100, self._poll_pending)
 
     def _apply(self, token: int, key: tuple, content: PreviewContent) -> None:
-        if token != self._token:
+        if token != self._token or self._view != "text":
             return
-        self._cache[key] = content
-        while len(self._cache) > CACHE_LIMIT:
-            self._cache.popitem(last=False)
+        if content.reusable:
+            self._cache[key] = content
+            while len(self._cache) > CACHE_LIMIT:
+                self._cache.popitem(last=False)
         self._body_preview = content
-        if self._view == "image":
-            return
-        if self._view == "evidence" and self._current is not None and self._current.evidence:
-            result = self._current
-            self.info_var.set(info_line(result, content))
-            self._pages = content.pages if result.file_kind is FileKind.PDF else 0
-            target = page_of(result.evidence[0].location) or 1
-            self._page = min(target, self._pages or 1)
-            self._update_page_controls()
-            return
         self._render_selected()
 
     def _render_selected(self) -> None:
@@ -421,7 +463,7 @@ class PreviewPane(ttk.Frame):
         if result is None:
             return
         body = self._body_preview
-        if self._view == "evidence" and result.evidence:
+        if self._view == "evidence":
             evidence = result.evidence[:100]
             lines = []
             locations = []
@@ -440,8 +482,8 @@ class PreviewPane(ttk.Frame):
                 remaining -= len(snippet)
             content = PreviewContent(
                 title=result.name, lines=lines, locations=locations,
-                pages=body.pages if body else 0,
-                note="取得済みの一致箇所を表示（最大100件）。検索結果のHit数とは別です。",
+                note=("取得済みの一致箇所です。本文を選ぶと原本を確認します。" if lines
+                      else "保存された一致箇所はありません。原本を確認するには「本文」を選びます。"),
             )
         else:
             content = body or PreviewContent(
@@ -449,16 +491,21 @@ class PreviewPane(ttk.Frame):
             )
         self._render(content, result)
 
-    def _build(self, entry: FileEntry, options: ExtractOptions, chunks: list) -> PreviewContent:
+    def _build(self, entry: FileEntry, options: ExtractOptions, chunks: list, cancel=None) -> PreviewContent:
+        size = 0
+
+        def collect(chunk):
+            nonlocal size
+            size += len(chunk.text)
+            if size > MAX_PREVIEW_SCAN_CHARS or len(chunks) >= MAX_PREVIEW_SCAN_CHUNKS:
+                raise StopExtraction("preview limit")
+            chunks.append(chunk)
+
         try:
-            extract(entry, entry.path, Sink(chunks.append), options)
-        except Exception as exc:
-            log.debug("preview extraction failed for %s: %s", entry.path, exc)
-            return PreviewContent(
-                title=os.path.basename(entry.path),
-                lines=[f"プレビューを作成できませんでした（{type(exc).__name__}）"],
-                note="本文を読み込めませんでした",
-            )
+            result = extract(entry, entry.path, Sink(collect, cancel), options)
+        except StopExtraction:
+            result = None
+        complete = bool(result and not (result.warnings or result.truncated or result.skipped))
         lines: list[str] = []
         locations: list[str] = []
         pages = 0
@@ -479,8 +526,8 @@ class PreviewPane(ttk.Frame):
                 lines.append("…（以降省略）")
                 locations.append("")
                 break
-        note = ""
-        if not lines:
+        note = "" if complete else "本文の一部を表示しています。Hit数は確定できません。"
+        if not lines and complete:
             note = "本文テキストが見つかりませんでした（スキャンPDFはOCR設定を確認してください）"
         return PreviewContent(
             title=os.path.basename(entry.path),
@@ -488,15 +535,20 @@ class PreviewPane(ttk.Frame):
             locations=locations,
             note=note,
             pages=pages,
+            complete=complete,
+            reusable=complete,
         )
 
     # ------------------------------------------------------------ rendering
     def _render(self, content: PreviewContent, result: FileResult) -> None:
         self.title_var.set(content.title)
         self.info_var.set(info_line(result, content))
-        self._pages = content.pages if result.file_kind is FileKind.PDF else 0
-        target = page_of(result.evidence[0].location) if result.evidence else 1
-        self._page = min(max(1, target or 1), self._pages or 1)
+        self._pages = 0
+        if result.file_kind is FileKind.PDF:
+            page_hits = [page_of(hit.location) for hit in result.evidence
+                         if hit.kind in (ChunkKind.PAGE, ChunkKind.OCR)]
+            self._pages = max(content.pages, max(page_hits, default=1), 1)
+            self._page = next((page for page in page_hits if page > 0), 1)
         self._update_page_controls()
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
@@ -527,11 +579,7 @@ class PreviewPane(ttk.Frame):
         self._match_index = 0
         self._focus_current()
         # A PDF opens in text view (fast); the page image stays one click away.
-        if self._view == "image" and self._pages:
-            self._show_image_view()
-            self._request_page()
-        else:
-            self._show_text_view()
+
 
     def _focus_current(self) -> None:
         if not self._match_indexes:
