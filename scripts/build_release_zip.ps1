@@ -9,7 +9,7 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstall,
     [switch]$Measure,
-    [string]$Version = "5.2.1",
+    [string]$Version = "",
     [string]$OutputDirectory = "dist",
     [string]$Label = "win64"
 )
@@ -29,6 +29,11 @@ if (-not $SkipInstall) {
     & $python -m pip install --quiet --upgrade pip
     & $python -m pip install --quiet -r requirements.txt pyinstaller
     if ($LASTEXITCODE -ne 0) { throw "dependency installation failed" }
+}
+
+if (-not $Version) {
+    $Version = & $python -c "from filescope.version import __version__; print(__version__)"
+    if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "could not read FileScope version" }
 }
 
 $outputDir = if ([System.IO.Path]::IsPathRooted($OutputDirectory)) {
