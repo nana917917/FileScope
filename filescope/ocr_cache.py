@@ -81,18 +81,21 @@ class OcrCache:
             return None
 
     def put(self, key: str, path: str, page: int, text: str) -> None:
-        if not text:
+        self.put_many([(key, path, page, text)])
+
+    def put_many(self, entries: list[tuple[str, str, int, str]]) -> None:
+        if not entries:
             return
         try:
             with self._lock:
                 connection = self._connect()
                 now = time.time()
-                connection.execute(
-                    "INSERT OR REPLACE INTO ocr (key, path, page, text, chars, created_at, used_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (key, path, page, text, len(text), now, now),
-                )
-                connection.commit()
+                with connection:
+                    connection.executemany(
+                        "INSERT OR REPLACE INTO ocr (key, path, page, text, chars, created_at, used_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ((key, path, page, text, len(text), now, now) for key, path, page, text in entries),
+                    )
         except sqlite3.Error as exc:
             log.debug("ocr cache write failed: %s", exc)
 
@@ -124,18 +127,21 @@ class OcrCache:
         try:
             with self._lock:
                 connection = self._connect()
-                while self.size_bytes() > budget:
-                    row = connection.execute(
-                        "SELECT key, chars FROM ocr ORDER BY used_at ASC LIMIT 200"
-                    ).fetchall()
-                    if not row:
+                page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+                while True:
+                    allocated = connection.execute("PRAGMA page_count").fetchone()[0]
+                    free = connection.execute("PRAGMA freelist_count").fetchone()[0]
+                    if (allocated - free) * page_size <= budget:
                         break
-                    connection.executemany("DELETE FROM ocr WHERE key = ?", [(r[0],) for r in row])
-                    connection.commit()
-                    removed += len(row)
-                    if len(row) < 200:
+                    rows = connection.execute("SELECT key FROM ocr ORDER BY used_at ASC LIMIT 100").fetchall()
+                    if not rows:
                         break
-                connection.execute("VACUUM")
+                    with connection:
+                        connection.executemany("DELETE FROM ocr WHERE key = ?", rows)
+                    removed += len(rows)
+                if removed or allocated * page_size > budget:
+                    connection.execute("VACUUM")
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.Error as exc:
             log.debug("ocr cache trim failed: %s", exc)
         return removed

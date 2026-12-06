@@ -37,10 +37,13 @@ class IndexSearcher:
         """
         if not _requires_positive_term(self.matcher.root) or not self.options.ignore_width:
             return None
+        return self._load_entries(self._candidate_ids(), limit=limit)
+
+    def _candidate_ids(self) -> set[int]:
         ids: set[int] = set()
         for term in _positive_terms(self.matcher.root):
             ids.update(self._ids_for_term(term))
-        return self._load_entries(ids, limit=limit)
+        return ids
 
     def _ids_for_term(self, term: Term) -> set[int]:
         pattern = self.matcher.pattern(term)
@@ -110,14 +113,14 @@ class IndexSearcher:
         if row is None or row[1] in ("skipped", "too_large", "empty"):
             return None
         file_id = row[0]
-        state = self.matcher.make_state(entry, flags=flags)
+        state = self.matcher.make_state(entry, flags=flags, count_all=self.matcher.has_threshold)
         # Stream the stored chunks so an early decision stops the read, exactly
         # like the direct path (JIT phase 1).
         total_chunks = 0
         for chunk in self.db.iter_chunks(file_id):
             total_chunks += 1
             outcome = state.feed(chunk)
-            if outcome is Outcome.ACCEPT:
+            if outcome is Outcome.ACCEPT and not self.matcher.has_threshold:
                 state.hit_count_exact = False
                 return outcome, state
             if outcome is Outcome.REJECT:

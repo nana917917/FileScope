@@ -193,7 +193,7 @@ def values_for(row: Row, ocr_available: bool = True, roots: tuple[str, ...] = ()
         "✓" if row.confirmed else "",
         result.name,
         match_text(result),
-        f"{result.hit_count}+" if not result.hit_count_exact else str(result.hit_count),
+        hits_text(result),
         kind,
         format_time(result.mtime_ns),
         format_size(result.size),
@@ -253,3 +253,22 @@ def copy_text_for(result: FileResult) -> str:
 
 def folder_of(path: str) -> str:
     return os.path.dirname(path)
+
+
+
+def hits_text(result: FileResult) -> str:
+    return str(result.hit_count) + ("" if result.hit_count_exact else "+")
+
+
+def results_tsv(results: list[FileResult]) -> str:
+    def cell(value) -> str:
+        text = str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+        # Excel interprets these prefixes as formulas on paste.
+        return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+    rows = ["ファイル名\t一致条件\tHit数\t種類\t保存場所\t更新日時\tサイズ（バイト）"]
+    rows.extend("\t".join(map(cell, (
+        result.name, match_text(result), hits_text(result), display_kind(result),
+        result.directory, format_time(result.mtime_ns), result.size,
+    ))) for result in results)
+    return "\n".join(rows)

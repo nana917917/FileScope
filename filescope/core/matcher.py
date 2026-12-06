@@ -171,6 +171,7 @@ class QueryMatcher:
             for term in _terms_under_not(root)
         }
         self.requires_eof = not _is_monotone(root)
+        self.has_threshold = any(isinstance(node, NOf) for node in _iter_nodes(root))
         self.positive_terms = _positive_terms(root)
 
     def _collect(self, node: Node | None) -> None:

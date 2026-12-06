@@ -127,7 +127,8 @@ class PdfExtractor:
             with context.options.measure("ocr_cache_read"):
                 cached = cache.get(key)
             if cached is not None:
-                sink.add(Chunk(text=cached, kind=ChunkKind.OCR, location=page_label))
+                context.options.count("ocr_cache_hits")
+                sink.text(cached, ChunkKind.OCR, page_label)
                 return cached
 
         image = None
@@ -146,13 +147,16 @@ class PdfExtractor:
             return ""
 
         text = ""
+        completed = False
         try:
             import pytesseract
 
+            context.options.count("ocr_runs")
             with context.options.measure("ocr"):
                 text = pytesseract.image_to_string(
                     image, lang=context.options.ocr_languages, timeout=MAX_PAGE_OCR_SECONDS
                 )
+            completed = True
         except RuntimeError as exc:  # pytesseract raises RuntimeError on timeout
             result.warnings.append(
                 Issue(
@@ -178,11 +182,11 @@ class PdfExtractor:
                 close()
 
         text = (text or "").strip()
+        if completed and cache is not None and key:
+            write = context.options.ocr_cache_write or cache.put
+            write(key, normalized_key(context.entry.path), index, text)
         if text:
             sink.add(Chunk(text=text, kind=ChunkKind.OCR, location=page_label))
-            if cache is not None and key:
-                write = context.options.ocr_cache_write or cache.put
-                write(key, normalized_key(context.entry.path), index, text)
         return text
 
 

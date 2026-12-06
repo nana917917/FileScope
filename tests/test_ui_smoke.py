@@ -631,3 +631,52 @@ def test_condition_dialog_has_stable_width_and_preserves_original_expression(tk_
             dialog.window.destroy()
         apply_theme(tk_root, "light")
         tk_root.withdraw()
+
+
+
+def test_tk_result_reuse_keeps_original_and_checks_hidden_results(tk_root, isolated_paths, tmp_path, monkeypatch):
+    folder = tmp_path / "sample"
+    folder.mkdir()
+    (folder / "shown.txt").write_text("AAA BBB", encoding="utf-8")
+    (folder / "hidden.txt").write_text("AAA BBB", encoding="utf-8")
+    (folder / "other.txt").write_text("AAA", encoding="utf-8")
+    settings = Settings(index_enabled=False, autosave_results=False)
+    window = MainWindow(tk_root, settings=settings)
+
+    def finish():
+        deadline = time.monotonic() + 10
+        while window._search_pending and time.monotonic() < deadline:
+            tk_root.update()
+            time.sleep(0.02)
+        assert window._result_set is not None
+
+    window.root_var.set(str(folder))
+    window.query_var.set("AAA")
+    window.start_search()
+    finish()
+    window.path_filter.set("shown")
+    window._render_results()
+    assert len(window.model.visible) == 1
+    monkeypatch.setattr("filescope.ui.main_window.simpledialog.askstring", lambda *_a, **_kw: "BBB")
+    window.refine_results()
+    finish()
+    assert {row.name for row in window._result_set.summary.results} == {"shown.txt", "hidden.txt"}
+    assert window._result_set.source_count == 3
+    window.switch_result_set()
+    assert len(window.model.all_rows) == 3
+    window.switch_result_set()
+    assert len(window.model.all_rows) == 2
+
+    window.tree.selection_set("0")
+    window._on_select()
+    selected = window._selected_result()
+    window.layout_var.set(1)
+    window.apply_layout()
+    assert len(window.body_paned.panes()) == 1
+    assert window._selected_result() == selected
+    window.layout_var.set(2)
+    window.apply_layout()
+    assert len(window.body_paned.panes()) == 2
+    assert Settings.load().window["result_layout"] == 2
+    assert window._selected_result() == selected
+    shutdown(window)

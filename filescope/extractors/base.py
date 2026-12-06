@@ -26,6 +26,7 @@ class ExtractOptions:
     archive_depth: int = 0
     ocr_cache_write: Callable | None = None
     measure: Callable = lambda _stage: nullcontext()
+    count: Callable = lambda _key: None
 
 
 @dataclass

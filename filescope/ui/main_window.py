@@ -30,8 +30,9 @@ from ..core.models import (
     SourceType,
 )
 from ..core.paths import normalized_key
-from ..core.query import parse_query
+from ..core.query import describe_query, parse_query
 from ..core.saved_results import ResultSet, SavedResults, merge_retry
+from ..core.scanner import refresh_entry
 from ..diagnostics import collect as collect_diagnostics
 from ..errors import QuerySyntaxError
 from ..index.database import IndexDatabase
@@ -94,6 +95,7 @@ class MainWindow(ttk.Frame):
         self._result_set: ResultSet | None = None
         self._other_result_set: ResultSet | None = None
         self._search_pending = False
+        self._condition_job = None
         self._run_scope = "all"
         self._run_origin: ResultSet | None = None
         self._run_form: dict | None = None
@@ -217,6 +219,12 @@ class MainWindow(ttk.Frame):
 
         appearance = tk.Menu(menu, tearoff=False)
         appearance.add_command(label="テーマと表示密度…", command=self.open_appearance)
+        self.layout_var = tk.IntVar(value=_bounded_layout_value(self.settings, "result_layout", 0, 0, 2))
+        for value, label in enumerate(("標準", "一覧重視", "プレビュー重視")):
+            appearance.add_radiobutton(label=label, variable=self.layout_var, value=value, command=self.apply_layout)
+        self.term_colors_var = tk.BooleanVar(value=bool(self.settings.window.get("term_colors", 1)))
+        appearance.add_checkbutton(label="一致語を色分け", variable=self.term_colors_var, command=self.apply_term_colors)
+        appearance.add_separator()
         appearance.add_command(label="一覧レイアウトを初期化", command=self.reset_result_layout)
         menu.add_cascade(label="表示", menu=appearance)
 
@@ -347,6 +355,13 @@ class MainWindow(ttk.Frame):
         for variable in (self.mode_var, self.exclude_var, self._refine_var):
             variable.trace_add("write", self._update_search_context)
         self._update_search_context()
+        self._condition_text = tk.StringVar()
+        meaning = ttk.Label(self, textvariable=self._condition_text, style="Muted.TLabel", padding=(16, 0, 16, 5))
+        meaning.pack(fill="x")
+        meaning.bind("<Configure>", lambda event: meaning.configure(wraplength=max(320, event.width - 32)))
+        for variable in (self.query_var, self.exclude_var, self._refine_var):
+            variable.trace_add("write", self._schedule_condition_meaning)
+        self._schedule_condition_meaning()
         actions = exact
         self.ocr_label = ttk.Label(
             actions,
@@ -381,6 +396,17 @@ class MainWindow(ttk.Frame):
         if self.state.part_number_mode:
             labels.append("品番検索")
         self.context_text.set(" · ".join(labels))
+
+    def _schedule_condition_meaning(self, *_args) -> None:
+        if self._condition_job is not None:
+            self.after_cancel(self._condition_job)
+        self._condition_job = self.after(160, self._show_condition_meaning)
+
+    def _show_condition_meaning(self) -> None:
+        self._condition_job = None
+        state = replace(self.state, query=self.query_var.get(), exclude_query=self.exclude_var.get())
+        query = state.combined_query()
+        self._condition_text.set(describe_query(query, state.legacy_operator))
 
     def _schedule_filter(self, *_args):
         if self._filter_job is not None:
@@ -440,6 +466,7 @@ class MainWindow(ttk.Frame):
         right_edge.configure(highlightthickness=1)
         body.add(left, weight=3)
         body.add(right_edge, weight=2)
+        self._preview_container = right_edge
 
         results_bar = ttk.Frame(left)
         results_bar.pack(fill="x", pady=(0, 4))
@@ -495,6 +522,19 @@ class MainWindow(ttk.Frame):
         self.source_facet_frame.pack(side="left", fill="x", expand=True)
         ttk.Button(self.facet_inner, text="解除", command=self.clear_facets).pack(side="right", padx=6)
 
+        review_button = ttk.Menubutton(results_bar, text="一覧操作")
+        review_button.pack(side="right", padx=2)
+        review_menu = tk.Menu(review_button, tearoff=False)
+        review_button.configure(menu=review_menu)
+        review_menu.add_command(label="次の未確認資料", command=self.next_unconfirmed)
+        review_menu.add_command(label="確認済みを切り替え", command=self.toggle_confirmed)
+        self.review_filter = tk.StringVar(value="all")
+        for label, value in (("すべて表示", "all"), ("未確認だけ表示", "new"), ("確認済みだけ表示", "done")):
+            review_menu.add_radiobutton(label=label, value=value, variable=self.review_filter,
+                                        command=self.apply_review_filter)
+        review_menu.add_separator()
+        for label, scope in (("選択行", "selected"), ("表示中", "visible"), ("すべて", "all")):
+            review_menu.add_command(label=f"{label}をExcel向けにコピー", command=lambda s=scope: self.copy_results(s))
         column_button = ttk.Menubutton(results_bar, text="列表示")
         column_button.pack(side="right", padx=4)
         column_menu = tk.Menu(column_button, tearoff=False)
@@ -573,6 +613,8 @@ class MainWindow(ttk.Frame):
 
         self.preview = PreviewPane(right, on_open=self.open_selected)
         self.preview.pack(fill="both", expand=True)
+        self.preview.multi_color = self.term_colors_var.get()
+        self.apply_layout(persist=False)
         # Without an explicit sash position the result pane (whose requested
         # width is the sum of its columns) can squeeze the preview to zero width.
         self.after(150, self._place_sash)
@@ -589,11 +631,34 @@ class MainWindow(ttk.Frame):
             self.settings.window[f"column_{key}"] = value
             self._column_vars[key].set(key in {"confirmed", "name", "displays", "hits", "kind", "path"})
         self.settings.window["preview_ratio_per_mille"] = 370
+        self.layout_var.set(0)
+        self.apply_layout(persist=False)
         self._update_columns()
         self._place_sash(force=True)
         self.settings.save()
 
+    def apply_term_colors(self) -> None:
+        self.preview.multi_color = self.term_colors_var.get()
+        self.settings.window["term_colors"] = int(self.term_colors_var.get())
+        self.settings.save()
+        self.preview.refresh_highlights()
+
+    def apply_layout(self, *, persist: bool = True) -> None:
+        mode = self.layout_var.get()
+        visible = str(self._preview_container) in self.body_paned.panes()
+        if mode == 1 and visible:
+            self.body_paned.forget(self._preview_container)
+        elif mode != 1 and not visible:
+            self.body_paned.add(self._preview_container, weight=2)
+        self.settings.window["result_layout"] = mode
+        self._sash_placed = False
+        self._place_sash(force=True)
+        if persist:
+            self.settings.save()
+
     def _place_sash(self, *, force: bool = False) -> None:
+        if self.layout_var.get() == 1:
+            return
         try:
             width = self.body_paned.winfo_width()
             if width < 400:
@@ -606,6 +671,8 @@ class MainWindow(ttk.Frame):
                 return
             ratio = _bounded_layout_value(self.settings, "preview_ratio_per_mille", 360, 200, 700) / 1000
             target = max(420, int(width * (1 - ratio)))
+            if self.layout_var.get() == 2:
+                target = max(265, int(width * 0.37))
             self.body_paned.sashpos(0, min(target, width - 300))
             self._sash_placed = True
         except tk.TclError:
@@ -623,14 +690,17 @@ class MainWindow(ttk.Frame):
         self.progress_bar.pack(side="left")
         ttk.Label(bar, textvariable=self._progress_text).pack(side="left", padx=10)
         def status_changed(*_args):
-            status.configure(text=self._status_text.get().split(" / 自動保存:", 1)[-1].strip()
-                             if " / 自動保存:" in self._status_text.get()
-                             else ("" if self._status_text.get().startswith(("検索完了", "検索終了", "検索中断"))
-                                   else self._status_text.get()))
+            value = self._status_text.get()
+            if " / 自動保存:" in value:
+                value = value.split(" / 自動保存:", 1)[1].strip()
+            elif value == self._progress_text.get() or value.startswith(("検索完了", "検索終了", "検索中断")):
+                value = ""
+            status.configure(text=value)
 
         status = ttk.Label(bar, style="Muted.TLabel")
         status.pack(side="right")
         self._status_text.trace_add("write", status_changed)
+        self._progress_text.trace_add("write", status_changed)
         ttk.Label(bar, text="外部送信なし / ローカル処理", style="Muted.TLabel").pack(side="right", padx=12)
         # Coverage answers "did it look at everything?" and stays on its own
         # line so it never competes with the progress line above.
@@ -1012,10 +1082,7 @@ class MainWindow(ttk.Frame):
     def _status_count(self) -> None:
         total = len(self.model.all_rows)
         shown = len(self.model.visible)
-        if shown == total:
-            self._result_count_text.set(f"{total:,}資料")
-        else:
-            self._result_count_text.set(f"{shown:,} / {total:,}資料（絞り込み中）")
+        self._result_count_text.set(f"{total:,}資料一致" + (f" / {shown:,}資料表示" if shown != total else ""))
 
     def _fill_window(self, start: int) -> None:
         total = len(self.model.visible)
@@ -1306,7 +1373,9 @@ class MainWindow(ttk.Frame):
         except queue.Empty:
             return
         if not ok:
-            messagebox.showerror("問題一覧", f"{'ファイル' if action == 'file' else 'フォルダー'}を開けませんでした。\n{path}\n\n{error or 'アクセスできないか、対象が見つかりません。'}")
+            target = "フォルダー" if action in ("folder", "reveal") else "ファイル"
+            detail = error or "アクセスできないか、対象が見つかりません。"
+            messagebox.showerror("開けません", f"{target}を開けませんでした。\n{path}\n\n{detail}", parent=self.master)
 
     def _copy_issue_path(self) -> None:
         path = self._selected_issue_path()
@@ -1376,6 +1445,7 @@ class MainWindow(ttk.Frame):
         self.state.facet_ocr = False
         self.state.confirmed_only = False
         self.state.unconfirmed_only = False
+        self.review_filter.set("all")
         for var in self._kind_filter_vars.values():
             var.set(False)
         if self._kind_filter_button is not None:
@@ -1385,12 +1455,14 @@ class MainWindow(ttk.Frame):
     def apply_refine(self) -> None:
         self.state.refine_text = self._refine_var.get()
         self._update_search_context()
+        self._schedule_condition_meaning()
         self.start_search()
 
     def clear_refine(self) -> None:
         self._refine_var.set("")
         self.state.refine_text = ""
         self._update_search_context()
+        self._schedule_condition_meaning()
         self.start_search()
 
     # ----------------------------------------------------------- saved results
@@ -1408,6 +1480,8 @@ class MainWindow(ttk.Frame):
         if result_set.scope == "refine":
             parts.insert(0, f"結果内検索（元の一致 {result_set.source_count:,}件"
                          f"{'・元の結果に未確認あり' if result_set.source_limited else ''}）")
+        if summary.work_counts.get("fast_pdf_direct"):
+            parts.append("高速：直接読込のPDFはOCRなし")
         if result_set.retried_count:
             parts.append(f"再試行 {result_set.retried_count:,}件反映")
         if result_set.saved_at:
@@ -1534,6 +1608,8 @@ class MainWindow(ttk.Frame):
             elif action == "load" and not self._search_busy():
                 self._other_result_set = None
                 self._install_result_set(value)
+                self.state.load_search_config(value.config)
+                self._apply_state_to_form()
             elif action == "save":
                 self._set_status("検索結果をローカルに保存しました")
             elif action == "delete":
@@ -1589,43 +1665,57 @@ class MainWindow(ttk.Frame):
                  "", f"実際の経過時間  {summary.elapsed:.2f}秒",
                  "処理別の累計時間（並列処理・内訳の重複を含む）"]
         lines.extend(f"{labels[key]}  {summary.timings[key]:.2f}秒" for key in labels if key in summary.timings)
+        lines.append(f"OCR実行 {summary.work_counts.get('ocr_runs', 0):,}ページ / "
+                     f"OCRキャッシュ利用 {summary.work_counts.get('ocr_cache_hits', 0):,}ページ")
         messagebox.showinfo("検索時間と対象範囲", "\n".join(lines), parent=self.master)
 
     # ------------------------------------------------------------ actions
     def open_selected(self) -> None:
         result = self._selected_result()
-        if result is None:
-            return
-        ok, error = shell.open_path(result.path)
-        if not ok:
-            messagebox.showerror("開けません", error)
+        if result is not None:
+            self._selected_file_action(result, "file")
 
     def reveal_selected(self) -> None:
         result = self._selected_result()
-        if result is None:
-            return
-        ok, error = shell.reveal_in_explorer(result.path)
-        if not ok:
-            messagebox.showerror("開けません", error)
+        if result is not None:
+            self._selected_file_action(result, "reveal")
 
     def open_excel_cell(self) -> None:
         result = self._selected_result()
         if result is None:
             return
-        if result.file_kind is not FileKind.EXCEL:
-            self.open_selected()
-            return
-        sheet, cell = "", ""
-        for evidence in result.evidence:
-            if "!" in evidence.location:
-                sheet, _, cell = evidence.location.partition("!")
-                break
-        ok, error = shell.open_excel_cell(result.path, sheet, cell)
-        if not ok:
-            # Fall back to opening the file so the user is never stuck.
-            self.open_selected()
-            if error:
-                self._status_text.set(f"Excelセル表示に失敗: {error}")
+        if result.file_kind is FileKind.EXCEL:
+            for hit in result.evidence:
+                if "!" in hit.location:
+                    sheet, cell = hit.location.rsplit("!", 1)
+                    self._selected_file_action(result, "cell", sheet=sheet, cell=cell)
+                    return
+        self._selected_file_action(result, "file")
+
+    def _selected_file_action(self, result: FileResult, action: str, *, sheet: str = "", cell: str = "") -> None:
+        from_snapshot = bool(self._result_set and self._result_set.saved_at)
+
+        def run():
+            if from_snapshot or action == "cell":
+                try:
+                    entry = refresh_entry(result.path)
+                except OSError:
+                    self._issue_action_queue.put((action, result.path, False, "原本が見つからないかアクセスできません。"))
+                    return
+                if action != "reveal" and (entry.size, entry.mtime_ns) != (result.size, result.mtime_ns):
+                    self._issue_action_queue.put((action, result.path, False, "ファイルが更新されています。再検索して確認してください。"))
+                    return
+            if action == "reveal":
+                success, error = shell.reveal_in_explorer(result.path)
+            elif action == "cell":
+                success, error = shell.open_excel_cell(result.path, sheet, cell)
+                if not success:
+                    success, error = shell.open_path(result.path)
+            else:
+                success, error = shell.open_path(result.path)
+            self._issue_action_queue.put((action, result.path, success, error))
+
+        threading.Thread(target=run, daemon=True, name="filescope-open-result").start()
 
     def copy_path(self) -> None:
         result = self._selected_result()
@@ -1642,6 +1732,63 @@ class MainWindow(ttk.Frame):
         self.master.clipboard_clear()
         self.master.clipboard_append(results_module.copy_text_for(result))
         self._status_text.set("根拠テキストをコピーしました")
+
+    def apply_review_filter(self) -> None:
+        value = self.review_filter.get()
+        self.state.confirmed_only = value == "done"
+        self.state.unconfirmed_only = value == "new"
+        self._render_results()
+
+    def next_unconfirmed(self) -> None:
+        rows = self.model.visible
+        if not rows:
+            return
+        selection = self.tree.selection()
+        start = int(selection[0]) + 1 if selection else 0
+        for offset in range(len(rows)):
+            index = (start + offset) % len(rows)
+            if not rows[index].confirmed:
+                self._fill_window(index)
+                if self.tree.exists(str(index)):
+                    self.tree.selection_set(str(index))
+                    self.tree.focus(str(index))
+                    self.tree.see(str(index))
+                return
+        self._set_status("表示中の未確認資料はありません")
+
+    def copy_results(self, scope: str) -> None:
+        if scope == "selected":
+            selected = self._selected_result()
+            items = [selected] if selected else []
+        else:
+            rows = self.model.visible if scope == "visible" else self.model.all_rows
+            items = [row.result for row in rows]
+        if items:
+            self.clipboard_clear()
+            self.clipboard_append(results_module.results_tsv(items))
+            self._set_status(f"{len(items):,}資料をコピーしました")
+
+    def show_same_name(self) -> None:
+        selected = self._selected_result()
+        if selected is None:
+            return
+        items = [row.result for row in self.model.all_rows if row.result.name.casefold() == selected.name.casefold()]
+        dialog = dialogs.Dialog(self.master, "同名ファイルを確認", width=785, height=390)
+        body = ttk.Frame(dialog, padding=10)
+        body.pack(fill="both", expand=True)
+        text = tk.Text(body, wrap="word", font="TkTextFont", padx=9, pady=7)
+        text.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=text.yview)
+        scroll.pack(side="right", fill="y")
+        text.configure(yscrollcommand=scroll.set)
+        text.insert("end", f"{selected.name}（{len(items):,}件）\n")
+        for item in items:
+            text.insert("end", f"\n{item.directory}\n"
+                        f"{results_module.format_time(item.mtime_ns)}　{results_module.format_size(item.size)}　"
+                        f"Hit {results_module.hits_text(item)}\n{results_module.match_text(item)}\n")
+        text.configure(state="disabled")
+        ttk.Button(dialog, text="閉じる", command=dialog._cancel).pack(anchor="e", padx=10, pady=7)
+        dialog.show()
 
     def toggle_confirmed(self) -> None:
         selection = self.tree.selection()
@@ -1661,7 +1808,10 @@ class MainWindow(ttk.Frame):
             row.confirmed = True
         self.settings.confirmed_paths = sorted(confirmed)
         self.settings.save()
-        self._refresh_row(index)
+        if self.state.confirmed_only or self.state.unconfirmed_only:
+            self._render_results()
+        else:
+            self._refresh_row(index)
 
     def exclude_selected(self) -> None:
         result = self._selected_result()
@@ -1703,7 +1853,9 @@ class MainWindow(ttk.Frame):
         menu.add_separator()
         menu.add_command(label="ファイル名・一致条件・パスの全文…", command=self.show_result_details)
         menu.add_command(label="パスをコピー", command=self.copy_path)
-        menu.add_command(label="Copy Content", command=self.copy_content)
+        menu.add_command(label="一致内容をコピー", command=self.copy_content)
+        menu.add_command(label="選択行をExcel向けにコピー", command=lambda: self.copy_results("selected"))
+        menu.add_command(label="同名ファイルを確認…", command=self.show_same_name)
         menu.add_separator()
         menu.add_command(label="確認済みを切り替え", command=self.toggle_confirmed)
         menu.add_command(label="結果から除外", command=self.exclude_selected)
@@ -1836,25 +1988,32 @@ class MainWindow(ttk.Frame):
 
     def open_history(self) -> None:
         entries = [
-            (
-                f"{entry.get('at', '')}  {entry.get('query', '')}  ({entry.get('hits', 0)}件)"
-                f"  {entry.get('mode', '')}",
-                entry,
-            )
+            (f"{entry.get('at', '')}   {entry.get('query', '')}   {entry.get('hits', 0):,}資料   "
+             f"{MODE_LABELS.get(entry.get('mode'), '')}   {entry.get('root', '')}", entry)
             for entry in self.settings.history
         ]
-        dialog = dialogs.ListDialog(
-            self.master, title="検索履歴", entries=entries, empty_message="履歴がありません"
-        )
-        entry = dialog.show()
-        if entry:
-            self.query_var.set(entry.get("query", ""))
-            self._refine_var.set("")
+        choice = dialogs.ListDialog(
+            self.master, title="検索履歴", entries=entries, empty_message="履歴がありません",
+            searchable=True, accept_label="条件を復元", alternate="再検索",
+        ).show()
+        if choice is None:
+            return
+        entry, rerun = choice
+        if isinstance(entry.get("form"), dict):
+            apply_preset(self.state, entry["form"])
+        else:
+            self.state.query = entry.get("query", "")
+            self.state.exclude_query = ""
             self.state.refine_text = ""
-            if entry.get("root"):
-                self.root_var.set(entry["root"])
-            self._sync_state()
+            self.state.root = entry.get("root") or self.state.root
+            mode = entry.get("mode")
+            if mode in MODE_LABELS:
+                self.state.mode = mode
+        self._apply_state_to_form()
+        if rerun:
             self.start_search()
+        else:
+            self._set_status("履歴の検索条件を復元しました")
 
     def _apply_state_to_form(self) -> None:
         self.root_var.set(self.state.root)
@@ -1869,17 +2028,17 @@ class MainWindow(ttk.Frame):
         self.kind_vars["text"].set(self.state.include_text)
         self.kind_vars["unknown"].set(self.state.include_unknown_text)
         self._update_mode_hint()
+        self._schedule_condition_meaning()
 
     def _focus_preview_search(self) -> None:
-        from tkinter import simpledialog
-
         term = simpledialog.askstring("プレビュー内検索", "プレビュー内で検索する語", parent=self.master)
         if not term:
             return
         result = self._selected_result()
         if result is None:
             return
-        self.preview.show(result, self.state.to_config(self.settings), search_text=term)
+        self._on_select()
+        self.preview.set_find_term(term)
 
     # ------------------------------------------------------------ exports
     def export_csv(self) -> None:
@@ -1967,9 +2126,10 @@ class MainWindow(ttk.Frame):
             self._sync_state()
             width = max(1, self.body_paned.winfo_width())
             with suppress(tk.TclError, ValueError):
-                self.settings.window["preview_ratio_per_mille"] = round(
-                    (width - self.body_paned.sashpos(0)) / width * 1000
-                )
+                if self.layout_var.get() == 0:
+                    self.settings.window["preview_ratio_per_mille"] = round(
+                        (width - self.body_paned.sashpos(0)) / width * 1000
+                    )
             for key, _label, _default_width in results_module.COLUMNS:
                 with suppress(tk.TclError, ValueError):
                     self.settings.window[f"column_{key}"] = int(self.tree.column(key, "width"))

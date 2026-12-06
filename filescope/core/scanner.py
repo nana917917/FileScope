@@ -119,12 +119,12 @@ def _make_entry(item: os.DirEntry, source_type: SourceType, remote: bool) -> Fil
 
 
 
-def refresh_entry(path: str) -> FileEntry:
+def refresh_entry(path: str, *, source_type: SourceType | None = None) -> FileEntry:
     """Read current metadata for an explicit path without enumerating a folder."""
     info = os.stat(path)
     if not stat.S_ISREG(info.st_mode):
         raise FileNotFoundError(path)
-    source_type = windows.classify_source(path)
+    source_type = source_type or windows.classify_source(path)
     attributes = int(getattr(info, "st_file_attributes", 0) or 0)
     return FileEntry(
         path=path,

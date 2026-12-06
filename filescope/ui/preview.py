@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import threading
 import tkinter as tk
 from collections import OrderedDict
@@ -34,6 +35,7 @@ CACHE_LIMIT = 8
 MAX_PIXELS = 12_000_000          # one page stays well under ~48MB
 PAGE_CACHE_LIMIT = 3
 ZOOM_STEPS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+TERM_COLORS = ("#ffe680", "#c5e5ff", "#cceac9", "#ffd9b5", "#e9d9fa", "#c8ece8")
 
 
 @dataclass
@@ -45,6 +47,8 @@ class PreviewContent:
     pages: int = 0
     complete: bool = False
     reusable: bool = False
+    groups: list[str] = field(default_factory=list)
+    evidence_terms: list[tuple[str, ...]] = field(default_factory=list)
 
 
 class PreviewPane(ttk.Frame):
@@ -53,7 +57,9 @@ class PreviewPane(ttk.Frame):
         self.on_status = on_status
         self._cache: OrderedDict[tuple, PreviewContent] = OrderedDict()
         self._page_cache: OrderedDict[tuple, tuple[object, int]] = OrderedDict()
-        self._match_indexes: list[str] = []
+        self.multi_color = True
+        self._match_indexes: list[tuple[str, str, str, int]] = []
+        self._all_matches: list[tuple[str, str, str, int]] = []
         self._match_index = 0
         self._token = 0
         self._current: FileResult | None = None
@@ -105,8 +111,14 @@ class PreviewPane(ttk.Frame):
         for label, value in (("一致箇所", "evidence"), ("本文", "text")):
             ttk.Radiobutton(modes, text=label, variable=self.view_choice, value=value,
                             command=lambda mode=value: self.set_view(mode)).pack(side="left", padx=(0, 8))
+        self.term_selector = ttk.Combobox(modes, state="readonly", width=13, values=("全一致語",))
+        self.term_selector.pack(side="right", padx=4)
+        self.term_selector.current(0)
+        self.term_selector.bind("<<ComboboxSelected>>", self._select_term)
         self.info_var = tk.StringVar(value="")
-        ttk.Label(self, textvariable=self.info_var, style="Muted.TLabel").pack(anchor="w", padx=5)
+        info = ttk.Label(self, textvariable=self.info_var, style="Muted.TLabel")
+        info.pack(fill="x", anchor="w", padx=5)
+        info.bind("<Configure>", lambda event: info.configure(wraplength=max(150, event.width)))
 
     def _build_view_switch(self) -> None:
         self.view_bar = ttk.Frame(self)
@@ -141,7 +153,10 @@ class PreviewPane(ttk.Frame):
         self.text.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.text.tag_configure("hit", background="#ffe680", foreground="#202020")
-        self.text.tag_configure("current", background="#ffb347", foreground="#202020")
+        for index, color in enumerate(TERM_COLORS):
+            self.text.tag_configure(f"term{index}", background=color, foreground="#202020")
+        self.text.tag_configure("current", background="#ffb347", foreground="#202020", underline=True)
+        self.text.tag_raise("current")
         self.text.tag_configure("location", foreground="#28795c")
         self.text.tag_configure("note", foreground="#777777")
 
@@ -198,6 +213,9 @@ class PreviewPane(ttk.Frame):
         self._current = None
         self._body_preview = None
         self._match_indexes = []
+        self._all_matches = []
+        self.term_selector.configure(values=("全一致語",))
+        self.term_selector.current(0)
         self.title_var.set("プレビュー")
         self.match_var.set("")
         self.info_var.set("")
@@ -403,9 +421,8 @@ class PreviewPane(ttk.Frame):
                 options = replace(options, ocr_cache_write=lambda *args: ocr_writes.append(args))
                 content = self._build(entry, options, chunks, cancel)
                 self._verify_entry(entry, policy)
-                if options.ocr_cache is not None:
-                    for args in ocr_writes:
-                        options.ocr_cache.put(*args)
+                if options.ocr_cache is not None and not cancel.is_set():
+                    options.ocr_cache.put_many(ocr_writes)
         except OSError:
             content = PreviewContent(result.name, note="原本が見つからないか、アクセスできません。")
         except ValueError as exc:
@@ -458,35 +475,29 @@ class PreviewPane(ttk.Frame):
         self._body_preview = content
         self._render_selected()
 
+    def set_find_term(self, term: str) -> None:
+        self._search_text = term
+        self.refresh_highlights()
+
+    def refresh_highlights(self) -> None:
+        if self._view != "image":
+            self._render_selected()
+
+    def _select_term(self, _event=None) -> None:
+        selection = self.term_selector.current()
+        term = self.term_selector.get() if selection > 0 else ""
+        self._match_indexes = [match for match in self._all_matches if not term or match[2] == term]
+        self._match_index = 0
+        self._focus_current()
+
     def _render_selected(self) -> None:
         result = self._current
         if result is None:
             return
-        body = self._body_preview
         if self._view == "evidence":
-            evidence = result.evidence[:100]
-            lines = []
-            locations = []
-            remaining = MAX_PREVIEW_CHARS
-            seen = set()
-            for hit in evidence:
-                key = (hit.location, hit.snippet)
-                if key in seen:
-                    continue
-                seen.add(key)
-                if remaining <= 0:
-                    break
-                snippet = hit.snippet[:remaining]
-                lines.append(snippet)
-                locations.append(hit.location)
-                remaining -= len(snippet)
-            content = PreviewContent(
-                title=result.name, lines=lines, locations=locations,
-                note=("取得済みの一致箇所です。本文を選ぶと原本を確認します。" if lines
-                      else "保存された一致箇所はありません。原本を確認するには「本文」を選びます。"),
-            )
+            content = grouped_evidence(result)
         else:
-            content = body or PreviewContent(
+            content = self._body_preview or PreviewContent(
                 title=result.name, lines=[], locations=[], note="本文を読み込み中…",
             )
         self._render(content, result)
@@ -552,42 +563,66 @@ class PreviewPane(ttk.Frame):
         self._update_page_controls()
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
-        terms = list(result.matched_terms) or ([self._search_text] if self._search_text else [])
-        self._match_indexes = []
+        terms = list(dict.fromkeys(result.matched_terms))
+        if self._search_text and self._search_text not in terms:
+            terms.append(self._search_text)
+        self._all_matches = []
+        previous_term = self.term_selector.get()
+        self.term_selector.configure(values=("全一致語", *terms))
+        selected = terms.index(self._search_text) + 1 if self._search_text in terms else (
+            terms.index(previous_term) + 1 if previous_term in terms else 0
+        )
+        self.term_selector.current(selected)
+        last_group = ""
         last_location = ""
-        for line, location in zip(content.lines, content.locations, strict=False):
+        for index, (line, location) in enumerate(zip(content.lines, content.locations, strict=False)):
+            group = content.groups[index] if content.groups else ""
+            if group != last_group:
+                self.text.insert("end", ("\n" if last_group else "") + f"{group}\n", ("location",))
+                last_group, last_location = group, ""
             if location and location != last_location:
-                self.text.insert("end", f"{location}\n", ("location",))
+                self.text.insert("end", f"{location}\n", ("note" if group else "location",))
                 last_location = location
-            if len(self._match_indexes) >= MAX_PREVIEW_HIGHLIGHTS:
-                self.text.insert("end", line + "\n")
-                continue
             start_index = self.text.index("end-1c")
             self.text.insert("end", line + "\n")
             end_index = self.text.index("end-1c")
-            for term in terms:
+            page = page_of(group or location) if result.file_kind is FileKind.PDF else 0
+            found_terms = set()
+            candidates = content.evidence_terms[index] if content.evidence_terms else terms
+            if self._search_text and self._search_text not in candidates:
+                candidates = (*candidates, self._search_text)
+            for term in candidates:
+                if len(self._all_matches) >= MAX_PREVIEW_HIGHLIGHTS:
+                    break
                 if not term:
                     continue
-                _highlight(self.text, start_index, end_index, term, self._match_indexes)
-                if len(self._match_indexes) >= MAX_PREVIEW_HIGHLIGHTS:
-                    break
-        if len(self._match_indexes) >= MAX_PREVIEW_HIGHLIGHTS:
+                shade = terms.index(term) if term in terms else 0
+                tag = f"term{shade % len(TERM_COLORS)}" if self.multi_color else "hit"
+                if _highlight(self.text, start_index, end_index, term, self._all_matches, tag, page):
+                    found_terms.add(term)
+            if content.evidence_terms:
+                labels = [term for term in content.evidence_terms[index] if term not in found_terms]
+                if labels:
+                    self.text.insert("end", "一致語  " + "、".join(labels) + "\n", ("note",))
+        if len(self._all_matches) >= MAX_PREVIEW_HIGHLIGHTS:
             self.text.insert("end", "一致箇所の強調は先頭1,000件まで表示します。\n", ("note",))
         if content.note:
             self.text.insert("end", content.note + "\n", ("note",))
         self.text.configure(state="disabled")
-        self._match_index = 0
-        self._focus_current()
+        self._select_term()
         # A PDF opens in text view (fast); the page image stays one click away.
 
 
     def _focus_current(self) -> None:
+        self.text.tag_remove("current", "1.0", "end")
         if not self._match_indexes:
             self.match_var.set("一致 0")
             return
-        self.text.tag_remove("current", "1.0", "end")
-        index = self._match_indexes[self._match_index]
-        self.text.tag_add("current", index, f"{index}+1c")
+        index, end, _term, page = self._match_indexes[self._match_index]
+        self.text.tag_add("current", index, end)
+        if page and self._view != "image":
+            self._page = page
+            self._update_page_controls()
         self.text.see(index)
         self.match_var.set(f"一致 {self._match_index + 1}/{len(self._match_indexes)}")
 
@@ -597,6 +632,44 @@ class PreviewPane(ttk.Frame):
         if value:
             self.text.insert("end", value)
         self.text.configure(state="disabled")
+
+
+def grouped_evidence(result: FileResult) -> PreviewContent:
+    # Coalesce duplicate snippets produced by several positive terms and place
+    # locations below an extractor-supplied sheet, slide or page heading.
+    grouped: dict[str, dict[tuple[str, str], list[str]]] = {}
+    remaining = MAX_PREVIEW_CHARS
+    for hit in result.evidence[:100]:
+        group, location = "", hit.location
+        if result.file_kind is FileKind.EXCEL and "!" in location:
+            group, location = location.rsplit("!", 1)
+        elif result.file_kind is FileKind.POWERPOINT:
+            slide = re.match(r"^(スライド\d+(?:（非表示）)?)(?: (.*))?$", location)
+            if slide:
+                group, location = slide.group(1), slide.group(2) or ""
+        elif hit.kind in (ChunkKind.PAGE, ChunkKind.OCR) and result.file_kind is FileKind.PDF:
+            group, location = location, "OCR" if hit.kind is ChunkKind.OCR else ""
+        items = grouped.setdefault(group, {})
+        snippet = hit.snippet[:MAX_PREVIEW_CHARS]
+        key = (location, snippet)
+        if key not in items:
+            if remaining < len(snippet):
+                break
+            remaining -= len(snippet)
+            items[key] = []
+        if hit.term not in items[key]:
+            items[key].append(hit.term)
+    content = PreviewContent(result.name, note=(
+        "取得済みの一致箇所です。「本文」を選ぶと原本を確認します。" if result.evidence
+        else "保存された一致箇所はありません。原本を確認するには「本文」を選びます。"
+    ))
+    for group, items in grouped.items():
+        for (location, snippet), matched in items.items():
+            content.groups.append(group)
+            content.locations.append(location)
+            content.lines.append(snippet)
+            content.evidence_terms.append(tuple(matched))
+    return content
 
 
 def info_line(result: FileResult, content: PreviewContent) -> str:
@@ -630,13 +703,16 @@ def _size(value: int) -> str:
     return f"{value}B"
 
 
-def _highlight(text: tk.Text, start: str, end: str, term: str, found: list[str]) -> None:
-    """Highlight every occurrence of ``term`` between two indexes."""
+def _highlight(text: tk.Text, start: str, end: str, term: str, found: list, tag: str, page: int) -> bool:
     position = start
+    matched = False
     while len(found) < MAX_PREVIEW_HIGHLIGHTS:
         position = text.search(term, position, stopindex=end, nocase=True)
         if not position:
             break
-        text.tag_add("hit", position, f"{position}+{len(term)}c")
-        found.append(position)
-        position = f"{position}+{max(1, len(term))}c"
+        next_char = f"{position}+{max(1, len(term))}c"
+        text.tag_add(tag, position, next_char)
+        found.append((position, next_char, term, page))
+        position = next_char
+        matched = True
+    return matched

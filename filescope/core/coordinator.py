@@ -153,6 +153,7 @@ class SearchSession:
         self._pdf_queue: queue.Queue = queue.Queue(maxsize=256)
         self._index_candidates: set[str] | None = None
         self._timings: dict[str, float] = {}
+        self._work_counts: dict[str, int] = {}
         self._searcher: IndexSearcher | None = None
         self._session_started = 0.0
         self._last_progress = 0.0
@@ -264,6 +265,10 @@ class SearchSession:
         finally:
             with self._lock:
                 self._timings[stage] = self._timings.get(stage, 0.0) + time.perf_counter() - start
+
+    def _count(self, key: str) -> None:
+        with self._lock:
+            self._work_counts[key] = self._work_counts.get(key, 0) + 1
 
     def _prepare_index_candidates(self) -> None:
         if self.database is None or self.matcher is None:
@@ -529,16 +534,15 @@ class SearchSession:
 
         decision = onedrive.decide(entry, mode=self.config.mode, policy=self.config.online_files_policy)
         if not decision.read_content:
-            with self._lock:
-                self.coverage.skipped_online += 1
-                self.coverage.scanned += 1
-            if decision.reason:
-                self._add_issue(
-                    Issue(path=entry.path, code="online-only", message=decision.reason, severity=Severity.SKIP)
-                )
+            self._skip_online(entry, decision.reason)
             return
-
         self._read_and_match(entry, kind)
+
+    def _skip_online(self, entry: FileEntry, reason: str) -> None:
+        with self._lock:
+            self.coverage.skipped_online += 1
+            self.coverage.scanned += 1
+        self._add_issue(Issue(entry.path, "online-only", reason, Severity.SKIP))
 
     def _size_limit(self, kind: FileKind) -> int:
         limits = self.config.limits
@@ -562,6 +566,7 @@ class SearchSession:
             ocr_cache=self.ocr_cache,
             ocr_available=self.ocr_available,
             measure=self._measure,
+            count=self._count,
         )
 
     def _indexed_and_current(self, entry: FileEntry) -> bool:
@@ -626,15 +631,23 @@ class SearchSession:
             self.database is not None and self.config.mode != "fast"
             and not self.database.capacity_reached
         )
+        # A threshold decides inclusion early, but its label lists candidate
+        # words beyond the minimum. Collect them through EOF in both paths.
+        force_full = self.config.mode == "full" or self.matcher.has_threshold
         for attempt in range(2):
-            before = tempfiles.stat_signature(entry.path)
-            if before == (-1, -1):
+            try:
+                entry = refresh_entry(entry.path, source_type=entry.source_type)
+            except OSError:
                 break
-            entry = replace(entry, size=before[0], mtime_ns=before[1])
+            before = (entry.size, entry.mtime_ns)
+            decision = onedrive.decide(entry, mode=self.config.mode, policy=self.config.online_files_policy)
+            if not decision.read_content:
+                self._skip_online(entry, decision.reason)
+                return
             if entry.size > self._size_limit(kind):
                 self._process_file(entry)
                 return
-            state = self.matcher.make_state(entry, flags=self._flags(entry))
+            state = self.matcher.make_state(entry, flags=self._flags(entry), count_all=force_full)
             if not state.can_still_match():
                 with self._lock:
                     self.coverage.scanned += 1
@@ -649,17 +662,20 @@ class SearchSession:
                 outcome = state.feed(chunk)
                 if buffered is not None:
                     buffered.append(chunk)
-                elif outcome in (Outcome.ACCEPT, Outcome.REJECT):
+                elif not force_full and outcome in (Outcome.ACCEPT, Outcome.REJECT):
                     raise StopExtraction("decided")
 
             sink = Sink(emit, self.cancel_event)
             body_started = False
             try:
                 self._feed_name_and_path(sink, entry)
-                if buffered is None and not self.matcher.requires_eof and state.finish() is Outcome.ACCEPT:
+                if (buffered is None and not force_full and not self.matcher.requires_eof
+                        and state.finish() is Outcome.ACCEPT):
                     partial_hits = True
                 else:
                     body_started = True
+                    if self.config.mode == "fast" and kind is FileKind.PDF:
+                        self._count("fast_pdf_direct")
                     result = self._extract(entry, options, sink)
             except StopExtraction:
                 if self.cancel_event.is_set():
@@ -681,8 +697,7 @@ class SearchSession:
             if result is not None and result.truncated and not warnings:
                 warnings.append(Issue(entry.path, "extract-limit", "抽出上限まで確認しました"))
             if self.ocr_cache is not None:
-                for args in pending_ocr:
-                    self.ocr_cache.put(*args)
+                self.ocr_cache.put_many(pending_ocr)
             with self._lock:
                 self.coverage.scanned += 1
                 self.coverage.read += int(result is not None or body_started)
@@ -693,9 +708,9 @@ class SearchSession:
                 self._store_index(entry, buffered, False, status="empty")
             self._store_issue_list(warnings)
             # A partial read cannot prove conditions such as NOT or ocr:false.
-            if incomplete and (self.matcher.requires_eof or (result and result.skipped)):
+            if incomplete and self.matcher.requires_eof:
                 return
-            if partial_hits or incomplete or (not self.matcher.requires_eof and state.hit_count > 0):
+            if partial_hits or incomplete or (not force_full and not self.matcher.requires_eof and state.hit_count > 0):
                 state.hit_count_exact = False
             if state.finish() is Outcome.ACCEPT:
                 self._emit_result(entry, kind, state, from_index=False, ocr_pages=ocr_pages)
@@ -939,6 +954,7 @@ class SearchSession:
             index_used=bool(self.database is not None and coverage.indexed),
             index_coverage=index_coverage,
             timings=dict(self._timings),
+            work_counts=dict(self._work_counts),
         )
         self.summary = summary
         self._push(events.CoverageChanged(coverage=coverage, index_coverage=index_coverage))

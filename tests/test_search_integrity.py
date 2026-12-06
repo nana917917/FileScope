@@ -110,3 +110,11 @@ def test_negation_cannot_accept_at_filename_or_on_partial_body(tmp_path, monkeyp
     monkeypatch.setattr(SearchSession, "_extract", partial)
     summary = search(config)
     assert not summary.results and summary.coverage.warnings == 1
+
+
+
+def test_full_mode_reads_every_chunk_even_without_index(tmp_path):
+    (tmp_path / "a.txt").write_text("ALPHA\nALPHA ALPHA\n", encoding="utf-8")
+    config = SearchConfig(roots=(str(tmp_path),), query="ALPHA", mode="full", index_enabled=False)
+    result, = search(config).results
+    assert result.hit_count_exact and result.hit_count == 3

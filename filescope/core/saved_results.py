@@ -35,6 +35,7 @@ class ResultSet:
         coverage = self.summary.coverage
         return bool(self.summary.truncated or coverage.cancelled or coverage.errors
                     or coverage.warnings or coverage.skipped_size or coverage.skipped_online
+                    or self.summary.work_counts.get("fast_pdf_direct")
                     or coverage.unsearched > coverage.skipped_type)
 
     def refinement(self, additional_query: str) -> SearchConfig:

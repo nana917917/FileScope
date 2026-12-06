@@ -201,3 +201,15 @@ class TestSerialisation:
     def test_terms_helper(self) -> None:
         node = parse("A & !B & C")
         assert [t.text for t in terms(node)] == ["A", "C"]
+
+
+
+def test_query_description_uses_parsed_groups():
+    from filescope.core.query import describe_query
+
+    assert describe_query("(680S & SIDE) & (信頼性試験 | 温度サイクル)") == (
+        "必須：680S、SIDE　かつ　いずれか：信頼性試験、温度サイクル"
+    )
+    assert describe_query("2of(680S, DEV, SIDE)") == "候補3語のうち2語以上：680S、DEV、SIDE"
+    assert describe_query("AAA BBB", "OR") == "いずれか：AAA、BBB"
+    assert describe_query("NEAR(AAA,BBB,20)").startswith("詳細条件：")

@@ -139,6 +139,19 @@ class UiState:
             index_max_bytes=settings.index_max_bytes,
         )
 
+    def load_search_config(self, config: SearchConfig) -> None:
+        self.root = "; ".join(config.roots)
+        self.query = config.query
+        self.refine_text = ""
+        self.exclude_query = ""
+        for name in (
+            "mode", "legacy_operator", "case_sensitive", "ignore_width", "part_number_mode",
+            "include_subfolders", "include_excel", "include_pdf", "include_word", "include_powerpoint",
+            "include_text", "include_unknown_text", "include_archives", "search_path_names", "search_formula",
+            "pdf_ocr_mode", "ocr_languages", "online_files_policy", "workers",
+        ):
+            setattr(self, name, getattr(config, name))
+
     def combined_query(self) -> str:
         """Combine the primary query, result refinement and exclusions."""
         query = self.query.strip()
@@ -197,6 +210,13 @@ def apply_filters(rows: list, state: UiState, confirmed: set[str]) -> list:
 
 def record_history(settings: Settings, state: UiState | SearchConfig, hits: int, elapsed: float,
                    form: dict | None = None) -> None:
+    if form is None:
+        if isinstance(state, UiState):
+            form = preset_from_state(state, "")
+        else:
+            restored = UiState()
+            restored.load_search_config(state)
+            form = preset_from_state(restored, "")
     settings.add_history(
         {
             "query": state.combined_query() if isinstance(state, UiState) else state.query,
@@ -224,6 +244,10 @@ def preset_from_state(state: UiState, name: str) -> dict:
         "ignore_width": state.ignore_width,
         "part_number_mode": state.part_number_mode,
         "pdf_ocr_mode": state.pdf_ocr_mode,
+        "ocr_languages": state.ocr_languages,
+        "online_files_policy": state.online_files_policy,
+        "search_formula": state.search_formula,
+        "workers": state.workers,
         "include_excel": state.include_excel,
         "include_pdf": state.include_pdf,
         "include_word": state.include_word,

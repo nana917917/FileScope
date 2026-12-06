@@ -184,3 +184,35 @@ def test_real_tesseract_recognises_english(tmp_path) -> None:  # pragma: no cove
     assert "AAA" in text.upper().replace(" ", "")
     _ = ImageDraw
     _ = Image
+
+
+
+def test_full_mode_reuses_only_current_ocr_pages(monkeypatch, scan_pdf, tmp_path):
+    from dataclasses import replace
+
+    from filescope.core.coordinator import SearchConfig, SearchSession
+
+    calls = install_fake_tesseract(monkeypatch)
+    monkeypatch.setattr(pdf_module, "render_page", lambda *_args: FakeImage())
+    cache = OcrCache(str(tmp_path / "pages.sqlite3"))
+    config = SearchConfig(query="AAA", mode="full", pdf_ocr_mode="all", search_path_names=False)
+
+    def run(search_config):
+        session = SearchSession(search_config, target_paths=(str(scan_pdf),), ocr_cache=cache, ocr_available=True)
+        session.start()
+        assert session.wait(5)
+        assert len(session.summary.results) == 1
+        return session.summary.work_counts
+
+    try:
+        assert run(config) == {"ocr_runs": 1}
+        assert run(config) == {"ocr_cache_hits": 1}
+        assert run(replace(config, ocr_languages="eng")) == {"ocr_runs": 1}
+        # Extra PDF trailer whitespace changes the source fingerprint without
+        # altering the rendered page produced by the fake engine.
+        with scan_pdf.open("ab") as handle:
+            handle.write(b"\n")
+        assert run(config) == {"ocr_runs": 1}
+        assert calls["count"] == 3
+    finally:
+        cache.close()

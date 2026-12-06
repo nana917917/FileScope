@@ -956,3 +956,44 @@ def _extension_set(meta: Meta) -> set[str] | None:
     if meta.field == "ext" and meta.op == "in":
         return {"." + value.lstrip(".") for value in meta.value.split(",") if value}
     return None
+
+
+
+def describe_query(query: str, legacy_operator: str = "OR") -> str:
+    """Explain simple AST groups and preserve the original for complex expressions."""
+    if not query.strip():
+        return ""
+    try:
+        root = parse_query(query, legacy_operator=legacy_operator)
+    except QuerySyntaxError:
+        return "検索式を確認してください"
+    labels: list[str] = []
+    required: list[str] = []
+    excludes: list[str] = []
+
+    def display(term: Term) -> str:
+        return f"「{term.text}」" if term.phrase else term.text
+
+    def describe(node: Node) -> bool:
+        if isinstance(node, And):
+            return all(describe(child) for child in node.children)
+        if isinstance(node, Term):
+            required.append(display(node))
+            return True
+        if isinstance(node, Not) and isinstance(node.child, Term):
+            excludes.append(display(node.child))
+            return True
+        if isinstance(node, (Or, NOf)) and all(isinstance(c, Term) for c in node.children):
+            prefix = (f"候補{len(node.children)}語のうち{node.count}語以上" if isinstance(node, NOf) else "いずれか")
+            labels.append(prefix + "：" + "、".join(display(child) for child in node.children))
+            return True
+        return False
+
+    if root is None or not describe(root):
+        return "詳細条件：" + (query[:180] + "…" if len(query) > 180 else query)
+    if required:
+        labels.insert(0, "必須：" + "、".join(required))
+    if excludes:
+        labels.append("除外：" + "、".join(excludes))
+    result = "　かつ　".join(labels)
+    return result[:180] + "…" if len(result) > 180 else result
