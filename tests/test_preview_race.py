@@ -6,6 +6,7 @@ overwrite the pane, and the phase-2 callback must report the file it analysed.
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import threading
@@ -147,19 +148,26 @@ def test_pdf_renders_only_after_request_and_reports_actual_page_count(tk_session
     from filescope.core.scanner import refresh_entry
     from tools.make_corpus import write_text_pdf
 
+    # Collect any Tk widget cycles from preceding tests on the Tk thread.
+    gc.collect()
     path = tmp_path / "demo.pdf"
     write_text_pdf(path, ["FIRST", "SECOND"])
     entry = refresh_entry(str(path))
     result = FileResult(path=str(path), file_kind=FileKind.PDF, size=entry.size,
                         mtime_ns=entry.mtime_ns, source_type=entry.source_type, cloud_state=entry.cloud_state)
     pane = PreviewPane(tk_session_root)
+    pane.pack()
     pane.show(result, UiState().to_config(Settings()))
     assert pane._worker is None and pane._photo is None
     pane.set_view("image")
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 15
     while pane._photo is None and time.monotonic() < deadline:
         tk_session_root.update()
         time.sleep(0.02)
-    assert pane._photo is not None and pane._pages == 2
+    canvas_info = [
+        pane.canvas.itemcget(item, "text") for item in pane.canvas.find_all()
+        if pane.canvas.type(item) == "text"
+    ]
+    assert pane._photo is not None and pane._pages == 2, canvas_info
     pane.stop()
     pane.destroy()

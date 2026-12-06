@@ -351,7 +351,7 @@ class PreviewPane(ttk.Frame):
         if image is None:
             self._draw_note("ページ画像を作成できませんでした")
             return
-        self._photo = ImageTk.PhotoImage(image)   # keep a reference for Tk
+        self._photo = ImageTk.PhotoImage(image, master=self.canvas)  # keep a reference for Tk
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
         self.canvas.configure(scrollregion=(0, 0, image.width, image.height))
