@@ -5,10 +5,12 @@ from __future__ import annotations
 import csv
 import os
 import queue
+import sqlite3
 import threading
 import time
 import tkinter as tk
 from contextlib import suppress
+from copy import copy
 from dataclasses import replace
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -31,7 +33,7 @@ from ..core.models import (
 )
 from ..core.paths import normalized_key
 from ..core.query import describe_query, parse_query
-from ..core.saved_results import ResultSet, SavedResults, merge_retry
+from ..core.saved_results import NON_FILE_ISSUES, ResultSet, SavedResults, merge_retry
 from ..core.scanner import refresh_entry
 from ..diagnostics import collect as collect_diagnostics
 from ..errors import QuerySyntaxError
@@ -99,6 +101,7 @@ class MainWindow(ttk.Frame):
         self._run_scope = "all"
         self._run_origin: ResultSet | None = None
         self._run_form: dict | None = None
+        self._retry_settings = ""
         self._saved_results = SavedResults()
         self._saved_queue: queue.Queue = queue.Queue()
         self._result_roots: tuple[str, ...] = ()
@@ -482,6 +485,12 @@ class MainWindow(ttk.Frame):
         add_menu.add_separator()
         add_menu.add_command(label="元の結果・結果内検索の切り替え", command=self.switch_result_set)
         add_search.configure(menu=add_menu)
+        self._result_conditions = tk.StringVar()
+        self._result_context_row = ttk.Frame(left)
+        ttk.Button(self._result_context_row, text="条件・時間…", command=self.show_search_timing).pack(side="right")
+        result_context = ttk.Label(self._result_context_row, textvariable=self._result_conditions, style="Muted.TLabel")
+        result_context.pack(side="left", fill="x", expand=True)
+        result_context.bind("<Configure>", lambda event: result_context.configure(wraplength=max(120, event.width - 8)))
         self.refine_frame = ttk.Frame(left)
         ttk.Label(self.refine_frame, text="追加条件（本文も再検索）").pack(side="left")
         entry = ttk.Entry(self.refine_frame, textvariable=self._refine_var)
@@ -787,6 +796,7 @@ class MainWindow(ttk.Frame):
         if scope == "all":
             self._other_result_set = None
         self._result_set = None
+        self._result_context_row.pack_forget()
         self.model.clear()
         self._window_start = 0
         self._clear_issues()
@@ -919,9 +929,13 @@ class MainWindow(ttk.Frame):
         self._finish_buttons()
         self._stop_progress()
         if scope == "retry" and origin is not None:
-            self._install_result_set(merge_retry(origin, summary, self.session.target_paths))
-            self._set_status("問題ファイルの再試行を中断しました" if summary.coverage.cancelled
-                             else f"問題ファイルの再試行終了｜{summary.coverage.scanned:,}件処理")
+            merged = merge_retry(origin, summary, self.session.target_paths, settings=self._retry_settings)
+            self._install_result_set(merged)
+            if merged is origin:
+                reason = "結果上限" if summary.truncated else "中断"
+                self._set_status(f"再試行を終了（{reason}）｜元の結果を表示中")
+            else:
+                self._set_status(f"再試行 {summary.coverage.discovered:,}資料｜問題記録 {len(summary.issues):,}件")
             return
         if scope == "refine" and origin is not None:
             self._other_result_set = origin
@@ -930,17 +944,20 @@ class MainWindow(ttk.Frame):
                 source_limited=origin.incomplete or origin.source_limited,
             )
         self._result_set = result_set
+        if scope == "refine" and origin is not None:
+            self._sync_form_if_shown(origin.config, config)
+        self._show_result_context(result_set)
         if len(self.model.all_rows) != len(summary.results):
             self.model.clear()
             confirmed = self.settings.confirmed_set()
             for row in summary.results:
                 self.model.add(row, confirmed=normalized_key(row.path) in confirmed)
-        self._coverage_text.set(summary.coverage.line())
         status = self._result_set_status(result_set)
         self._rebuild_facets()
         self._render_results()
         if scope == "all":
-            record_history(self.settings, config, len(summary.results), summary.elapsed, self._run_form)
+            record_history(self.settings, config, len(summary.results), summary.elapsed, self._run_form,
+                           searched_at=summary.started_at)
             self.settings.save()
         self._status_text.set(status)
         if scope == "all" and self.settings.autosave_results and summary.results:
@@ -1238,10 +1255,10 @@ class MainWindow(ttk.Frame):
         self.preview.show(
             result, config,
             ocr_cache=self.ocr_cache, ocr_available=self.ocr_status.ready,
-            on_chunks=lambda item, chunks: self._on_preview_chunks(item, chunks, generation, matcher),
+            on_chunks=lambda item, chunks: self._on_preview_chunks(item, chunks, generation, matcher, config.roots),
         )
 
-    def _on_preview_chunks(self, result, chunks, generation, matcher) -> None:
+    def _on_preview_chunks(self, result, chunks, generation, matcher, roots=()) -> None:
         """Worker-thread callback: compute the exact hit set for one file.
 
         ``result`` is the file the chunks belong to (not whatever row happens to
@@ -1264,8 +1281,7 @@ class MainWindow(ttk.Frame):
             cloud_state=result.cloud_state,
         )
         state = matcher.make_state(entry, count_all=True,
-                                   flags=RuntimeFlags(confirmed=result.confirmed, roots=self._result_roots)
-                                   if hasattr(self, "_result_roots") else None)
+                                   flags=RuntimeFlags(confirmed=result.confirmed, roots=roots))
         state.feed(Chunk(result.name, ChunkKind.NAME, "ファイル名"))
         state.feed(Chunk(result.directory, ChunkKind.PATH, "フォルダ"))
         for chunk in chunks:
@@ -1307,19 +1323,17 @@ class MainWindow(ttk.Frame):
                 generation, result, hits, evidence, terms, displays = self._full_scan_queue.get_nowait()
             except queue.Empty:
                 break
-            if generation != self._search_generation:
+            if generation != self._search_generation or not self.model.contains_result(result):
                 continue
-            for index, row in enumerate(self.model.visible):
-                if row.result is not result:
-                    continue
-                row.result.hit_count = hits
-                row.result.hit_count_exact = True
-                row.result.evidence = list(evidence)
-                row.result.matched_terms = tuple(terms)
-                row.result.displays = tuple(displays)
-                self._refresh_row(index)
-                updated = True
-                break
+            delta = hits - result.hit_count
+            result.__dict__.update(hit_count=hits, hit_count_exact=True, evidence=list(evidence),
+                                   matched_terms=tuple(terms), displays=tuple(displays))
+            if self._result_set:
+                self._result_set.summary.total_hits += delta
+            updated = True
+        if updated:
+            self._render_results()
+            self.preview.refresh_highlights()
         return updated
 
     def _selected_issue_path(self) -> str:
@@ -1466,6 +1480,38 @@ class MainWindow(ttk.Frame):
         self.start_search()
 
     # ----------------------------------------------------------- saved results
+    def _sync_form_if_shown(self, old, new) -> None:
+        self._sync_state()
+        draft = self.state.to_config(self.settings)
+        if (draft.roots, draft.query, draft.mode, draft.legacy_operator) == (
+            old.roots, old.query, old.mode, old.legacy_operator
+        ):
+            self.state.load_search_config(new)
+            self._apply_state_to_form()
+
+    def _show_result_context(self, result_set) -> None:
+        config = result_set.config
+        query = config.query if len(config.query) <= 120 else config.query[:117] + "…"
+        meaning = describe_query(config.query, config.legacy_operator)
+        root = config.roots[0] if config.roots else ""
+        if len(root) > 58:
+            root = "…" + root[-57:]
+        if len(config.roots) > 1:
+            root += f" ほか{len(config.roots) - 1}か所"
+        text = f"表示結果の条件｜{MODE_LABELS.get(config.mode, config.mode)}｜{query}"
+        if root:
+            text += f"｜{root}"
+        if meaning and not meaning.startswith("詳細条件："):
+            text += "\n" + meaning
+        self._result_conditions.set(text)
+        if not self._result_context_row.winfo_manager():
+            self._result_context_row.pack(fill="x", pady=(0, 4), before=self.facet_frame)
+        coverage = result_set.summary.coverage
+        if result_set.retry_coverage:
+            self._coverage_text.set(f"元の検索｜{coverage.line()}  ｜  直近の再試行 {result_set.retry_coverage.discovered:,}資料")
+        else:
+            self._coverage_text.set(coverage.line())
+
     def _result_set_status(self, result_set: ResultSet) -> str:
         summary = result_set.summary
         if summary.truncated:
@@ -1483,7 +1529,9 @@ class MainWindow(ttk.Frame):
         if summary.work_counts.get("fast_pdf_direct"):
             parts.append("高速：直接読込のPDFはOCRなし")
         if result_set.retried_count:
-            parts.append(f"再試行 {result_set.retried_count:,}件反映")
+            parts.append(f"再試行反映｜現在の問題記録 {len(summary.issues):,}件")
+        if summary.coverage.issues_omitted or result_set.retry_omitted:
+            parts.append("問題記録上限・未記録あり")
         if result_set.saved_at:
             at = time.strftime("%Y-%m-%d %H:%M", time.localtime(summary.started_at))
             parts.insert(0, f"保存時点の結果「{result_set.saved_name}」｜検索日時 {at}")
@@ -1505,7 +1553,7 @@ class MainWindow(ttk.Frame):
             self._add_issue(issue)
         self._rebuild_facets()
         self._render_results()
-        self._coverage_text.set(result_set.summary.coverage.line())
+        self._show_result_context(result_set)
         status = self._result_set_status(result_set)
         self._progress_text.set(status)
         self._status_text.set(status)
@@ -1517,15 +1565,7 @@ class MainWindow(ttk.Frame):
         if current is None or not current.summary.results:
             messagebox.showinfo("結果内検索", "先に検索するか、保存済み結果を開いてください。", parent=self.master)
             return
-        count = len(current.summary.results)
-        note = "\n元の検索には中断・未確認・結果上限があります。" if current.incomplete or current.source_limited else ""
-        additional = simpledialog.askstring(
-            "結果内検索",
-            f"前回の一致 {count:,}件を対象にします（表示フィルターで隠れている資料も含む）。"
-            f"\n元の条件と追加条件の両方を満たす資料を確認します。新規資料は全体検索で探せます。{note}"
-            "\n\n追加する検索式",
-            parent=self.master,
-        )
+        additional = dialogs.RefineResultsDialog(self.master, current).show()
         if not additional or not additional.strip():
             return
         config = replace(current.refinement(additional.strip()), confirmed=frozenset(self.settings.confirmed_set()))
@@ -1542,6 +1582,7 @@ class MainWindow(ttk.Frame):
         if self._search_busy() or self._result_set is None or self._other_result_set is None:
             return
         previous = self._other_result_set
+        self._sync_form_if_shown(self._result_set.config, previous.config)
         self._other_result_set = self._result_set
         self._install_result_set(previous)
 
@@ -1560,7 +1601,7 @@ class MainWindow(ttk.Frame):
         current = self._result_set
         targets = tuple({
             normalized_key(issue.path): issue.path for issue in current.summary.issues
-            if issue.path and issue.code not in ("scan-dir", "scan-stat", "result-cap")
+            if issue.path and issue.code not in NON_FILE_ISSUES
             and (not selected or normalized_key(issue.path) == normalized_key(selected))
         }.values())
         if not targets:
@@ -1571,16 +1612,29 @@ class MainWindow(ttk.Frame):
         config = replace(current.config, limits=replace(self.settings.limits),
                          online_files_policy=self.state.online_files_policy,
                          confirmed=frozenset(self.settings.confirmed_set()))
-        limits_changed = config.limits != current.config.limits
-        policy_label = ONLINE_POLICY_LABELS.get(config.online_files_policy, config.online_files_policy)
+        changes = []
+        limit_labels = {"office_max_bytes": "Office", "pdf_max_bytes": "PDF", "text_max_bytes": "Text",
+                        "unknown_text_max_bytes": "未知形式", "archive_max_bytes": "アーカイブ"}
+        for field, previous in vars(current.config.limits).items():
+            value = getattr(config.limits, field)
+            if value != previous:
+                title = limit_labels.get(field, field)
+                values = f"{human_size(previous)} → {human_size(value)}" if field.endswith("_bytes") else f"{previous} → {value}"
+                changes.append(f"{title}上限  {values}")
+        old_policy = ONLINE_POLICY_LABELS[current.config.online_files_policy]
+        new_policy = ONLINE_POLICY_LABELS[config.online_files_policy]
+        changes.append(f"オンライン専用  {old_policy}" + (f" → {new_policy}" if new_policy != old_policy else "（検索時と同じ）"))
+        if config.limits == current.config.limits:
+            changes.insert(0, "サイズ上限は検索時と同じ")
+        retry_settings = "\n".join(changes)
         if not messagebox.askyesno(
             "問題ファイルの再試行",
             f"記録されている問題ファイル {len(targets):,}件を元の条件で確認します。"
-            f"\nサイズ上限：{'現在の設定' if limits_changed else '検索時と同じ'}"
-            f"\nオンライン専用：{policy_label}\nフォルダーの探索エラーは対象範囲外です。",
+            f"\n\n{retry_settings}\n\nフォルダーの探索エラーは全体検索で確認できます。",
             parent=self.master,
         ):
             return
+        self._retry_settings = retry_settings
         self._launch_search(config, targets=targets, scope="retry", origin=current)
 
     def _start_saved_task(self, action: str, method, *args, **kwargs) -> None:
@@ -1629,15 +1683,23 @@ class MainWindow(ttk.Frame):
         if self._search_busy():
             return
         try:
+            metadata = {entry[0]: entry for entry in self._saved_results.list()}
+            storage = self._saved_results.size_bytes()
             entries = [
                 (f"{name}   {time.strftime('%Y-%m-%d %H:%M', time.localtime(at))}   {count:,}資料", key)
-                for key, name, at, count in self._saved_results.list()
+                for key, name, at, count in metadata.values()
             ]
         except Exception as exc:
             messagebox.showerror("保存済み結果", f"一覧を読み込めません（{type(exc).__name__}）", parent=self.master)
             return
         choice = dialogs.ListDialog(self.master, title="保存済み結果", entries=entries, searchable=True,
                                     accept_label="結果を開く", alternate="削除…",
+                                    detail=f"{len(entries):,}件｜ローカル保存領域 {human_size(storage)}",
+                                    orderings={
+                                        "検索日時が新しい順": lambda key: (-metadata[key][2], -key),
+                                        "保存名順": lambda key: metadata[key][1].casefold(),
+                                        "一致資料数が多い順": lambda key: -metadata[key][3],
+                                    },
                                     empty_message="保存済み結果はありません").show()
         if choice is None:
             return
@@ -1661,6 +1723,7 @@ class MainWindow(ttk.Frame):
             "index_write": "索引登録",
         }
         lines = [self._result_set_status(current), "", f"検索式  {current.config.query}",
+                 f"検索モード  {MODE_LABELS.get(current.config.mode, current.config.mode)}",
                  "検索場所  " + " / ".join(current.config.roots), "", summary.coverage.line(),
                  "", f"実際の経過時間  {summary.elapsed:.2f}秒",
                  "処理別の累計時間（並列処理・内訳の重複を含む）"]
@@ -1987,18 +2050,32 @@ class MainWindow(ttk.Frame):
             self._status_text.set(f"プリセット「{preset.get('name')}」を読み込みました")
 
     def open_history(self) -> None:
+        saved = {}
+        if os.path.isfile(self._saved_results.path):
+            with suppress(OSError, sqlite3.Error):
+                for key, _name, searched_at, _count in self._saved_results.list():
+                    saved.setdefault(searched_at, key)
         entries = [
             (f"{entry.get('at', '')}   {entry.get('query', '')}   {entry.get('hits', 0):,}資料   "
-             f"{MODE_LABELS.get(entry.get('mode'), '')}   {entry.get('root', '')}", entry)
+             f"{MODE_LABELS.get(entry.get('mode'), '')}   {entry.get('root', '')}"
+             + ("   [保存済み]" if entry.get("searched_at") in saved else ""), entry)
             for entry in self.settings.history
         ]
         choice = dialogs.ListDialog(
             self.master, title="検索履歴", entries=entries, empty_message="履歴がありません",
             searchable=True, accept_label="条件を復元", alternate="再検索",
+            extra="保存済み結果を開く" if any(entry.get("searched_at") in saved for entry in self.settings.history) else "",
         ).show()
         if choice is None:
             return
         entry, rerun = choice
+        if rerun == 2:
+            key = saved.get(entry.get("searched_at"))
+            if key is None:
+                messagebox.showinfo("検索履歴", "この検索の保存済み結果はありません。", parent=self.master)
+            elif not self._search_busy():
+                self._start_saved_task("load", self._saved_results.load, key)
+            return
         if isinstance(entry.get("form"), dict):
             apply_preset(self.state, entry["form"])
         else:
@@ -2169,7 +2246,7 @@ def write_results_csv(path: str, rows) -> bool:
                  "Source", "OCR", "場所", "根拠", "Path"]
             )
             for row in rows:
-                result = row.result
+                result = copy(row.result)
                 evidence = result.evidence[0] if result.evidence else None
                 writer.writerow(
                     [

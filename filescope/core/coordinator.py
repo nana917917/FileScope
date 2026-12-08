@@ -469,6 +469,8 @@ class SearchSession:
         if kind not in self.config.included_kinds():
             with self._lock:
                 self.coverage.skipped_type += 1
+            if self.target_paths is not None:
+                self._add_issue(Issue(entry.path, "target-type", "現在の対象形式では本文を確認できません", Severity.SKIP))
             return
         initial = self.matcher.make_state(entry, flags=self._flags(entry))
         if not initial.can_still_match():
@@ -492,6 +494,8 @@ class SearchSession:
             # disabled, unsupported Office variants): skip without touching it.
             with self._lock:
                 self.coverage.skipped_type += 1
+            if self.target_paths is not None:
+                self._add_issue(Issue(entry.path, "target-type", "現在の対象形式では本文を確認できません", Severity.SKIP))
             return
 
         key = normalized_key(entry.path)
@@ -848,6 +852,7 @@ class SearchSession:
             elif issue.severity is Severity.WARN:
                 self.coverage.warnings += 1
             if len(self._issues) >= self.config.max_issues:
+                self.coverage.issues_omitted += 1
                 return
             self._issues.append(issue)
         self._push(events.IssueAdded(issue=issue))

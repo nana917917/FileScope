@@ -82,6 +82,34 @@ def test_retry_replaces_only_target_and_preserves_other_problem(tmp_path):
     merged = merge_retry(origin, session.summary, session.target_paths)
     assert {row.name for row in merged.summary.results} == {"good.txt", "retry.txt"}
     assert [issue.path for issue in merged.summary.issues] == [str(files[1])]
-    assert merged.summary.coverage.skipped_size == 1
-    assert merged.summary.coverage.scanned == 2
+    assert merged.summary.coverage == origin.summary.coverage
+    assert merged.retry_coverage.scanned == 1
+    assert merged.retry_coverage.skipped_size == 0
     assert merged.incomplete
+
+
+
+def test_retry_preserves_folder_issues_and_original_on_cancel_or_cap(tmp_path):
+    from filescope.errors import Issue
+
+    file = tmp_path / "match.txt"
+    file.write_text("MATCH", encoding="utf-8")
+    cfg = SearchConfig(roots=(str(tmp_path),), query="MATCH", max_issues=4)
+    summary = search(cfg)
+    issues = [Issue(str(file), "ocr-timeout", "timeout"), Issue(str(file), "read", "warning"),
+              Issue(str(file), "scan-dir", "folder problem"), Issue(str(tmp_path), "scan-dir", "another folder")]
+    original = ResultSet(cfg, replace(summary, issues=issues))
+    retry = replace(summary, issues=[Issue(str(file), "target-type", "skipped")], results=[],
+                    coverage=replace(summary.coverage, hits=0, scanned=0, skipped_type=1))
+    merged = merge_retry(original, retry, (str(file),), settings="test settings")
+    assert not merged.summary.results
+    assert merged.summary.coverage == original.summary.coverage
+    assert merged.retry_coverage.skipped_type == 1 and merged.incomplete
+    assert [issue.code for issue in merged.summary.issues] == ["scan-dir", "scan-dir", "target-type"]
+    assert merge_retry(original, replace(retry, truncated=True), (str(file),)) is original
+    assert merge_retry(original, replace(retry, coverage=replace(retry.coverage, cancelled=True)), (str(file),)) is original
+    capped = merge_retry(original, replace(retry, coverage=replace(retry.coverage, issues_omitted=1)), (str(file),))
+    assert capped.retry_omitted and capped.incomplete and capped.summary.issues == original.summary.issues
+    assert merge_retry(capped, retry, (str(file),)).retry_omitted
+    same = merge_retry(original, replace(retry, results=summary.results * 2), (str(file),))
+    assert len(same.summary.results) == 1

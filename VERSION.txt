@@ -1,6 +1,6 @@
-FileScope 5.3.0-rc1 Windows portable
+FileScope 5.3.0-rc2 Windows portable
 Build: pyinstaller onedir (win64)
-Source: Git tag v5.3.0-rc1
+Source: Git tag v5.3.0-rc2
 
 Contents
   FileScope.exe        program (no Python installation required)

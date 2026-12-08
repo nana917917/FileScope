@@ -20,6 +20,7 @@ from ..core.query import (
     TYPE_EXTENSION_MAP,
     BuilderGroups,
     Meta,
+    describe_query,
     parse_into_groups,
     parse_query,
     to_query_string,
@@ -855,11 +856,15 @@ class ListDialog(Dialog):
     """Searchable picker for history, presets and saved results."""
 
     def __init__(self, parent, *, title: str, entries: list[tuple[str, object]], empty_message: str,
-                 accept_label: str = "使う", alternate: str = "", searchable: bool = False) -> None:
+                 accept_label: str = "使う", alternate: str = "", searchable: bool = False,
+                 detail: str = "", orderings: dict | None = None, extra: str = "") -> None:
         super().__init__(parent, title, width=625, height=380)
         self.entries = entries
         self.empty_message = empty_message
         self.alternate = alternate
+        self.orderings = orderings or {}
+        self.sort_var = tk.StringVar(value=next(iter(self.orderings), ""))
+        self.extra = extra
         self.filtered = entries
         body = ttk.Frame(self, padding=10)
         body.pack(fill="both", expand=True)
@@ -867,6 +872,12 @@ class ListDialog(Dialog):
         if searchable:
             ttk.Entry(body, textvariable=self.filter_text).pack(fill="x", pady=(0, 6))
             self.filter_text.trace_add("write", self._refresh)
+        if detail:
+            ttk.Label(body, text=detail, style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
+        if self.orderings:
+            order = ttk.Combobox(body, textvariable=self.sort_var, values=list(self.orderings), state="readonly")
+            order.pack(anchor="w", pady=(0, 6))
+            order.bind("<<ComboboxSelected>>", self._refresh)
         list_area = ttk.Frame(body)
         list_area.pack(fill="both", expand=True)
         self.listbox = tk.Listbox(list_area, height=14, exportselection=False)
@@ -880,6 +891,8 @@ class ListDialog(Dialog):
         buttons = ttk.Frame(self)
         buttons.pack(fill="x", padx=10, pady=8)
         ttk.Button(buttons, text=accept_label, command=self._accept).pack(side="right")
+        if extra:
+            ttk.Button(buttons, text=extra, command=lambda: self._accept(2)).pack(side="right", padx=4)
         if alternate:
             ttk.Button(buttons, text=alternate, command=lambda: self._accept(True)).pack(side="right", padx=4)
         ttk.Button(buttons, text="閉じる", command=self._cancel).pack(side="right", padx=4)
@@ -887,6 +900,9 @@ class ListDialog(Dialog):
     def _refresh(self, *_args):
         term = self.filter_text.get().strip().casefold()
         self.filtered = [(label, value) for label, value in self.entries if term in label.casefold()]
+        ordering = self.orderings.get(self.sort_var.get())
+        if ordering is not None:
+            self.filtered.sort(key=lambda item: ordering(item[1]))
         self.listbox.configure(state="normal")
         self.listbox.delete(0, "end")
         if self.filtered:
@@ -901,6 +917,59 @@ class ListDialog(Dialog):
             return
         value = self.filtered[selection[0]][1]
         self._close((value, alternate) if self.alternate else value)
+
+
+class RefineResultsDialog(Dialog):
+    def __init__(self, parent, current) -> None:
+        super().__init__(parent, "結果内検索", width=680, height=400)
+        self.current = current
+        self.additional = tk.StringVar()
+        self.combined = tk.StringVar()
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        count = len(current.summary.results)
+        scope = f"対象 {count:,}資料（表示フィルターで隠れた資料を含む）"
+        if current.incomplete or current.source_limited:
+            scope += "　元の検索に未確認・中断・上限あり"
+        ttk.Label(body, text=scope, wraplength=610).pack(anchor="w")
+        ttk.Label(body, text="元の検索式").pack(anchor="w", pady=(10, 0))
+        self.original = tk.StringVar(self, current.config.query)
+        ttk.Entry(body, state="readonly", textvariable=self.original).pack(fill="x")
+        ttk.Label(body, text="追加条件").pack(anchor="w", pady=(10, 0))
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        entry = ttk.Entry(row, textvariable=self.additional)
+        entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="条件を作る…", command=self._builder).pack(side="left", padx=(6, 0))
+        ttk.Label(body, text="実行する検索式（元の条件 AND 追加条件）").pack(anchor="w", pady=(10, 0))
+        ttk.Entry(body, state="readonly", textvariable=self.combined).pack(fill="x")
+        self.meaning = ttk.Label(body, wraplength=610, style="Muted.TLabel")
+        self.meaning.pack(anchor="w", pady=6)
+        self.additional.trace_add("write", self._update)
+        self._update()
+        buttons = ttk.Frame(body)
+        buttons.pack(side="bottom", fill="x")
+        ttk.Button(buttons, text="結果内検索", command=self._accept).pack(side="right")
+        ttk.Button(buttons, text="キャンセル", command=self._cancel).pack(side="right", padx=6)
+        entry.bind("<Return>", lambda _event: self._accept())
+        entry.focus_set()
+
+    def _builder(self):
+        query = ConditionBuilderDialog(self.window, initial=self.additional.get(),
+                                       legacy_operator=self.current.config.legacy_operator).show()
+        self.window.grab_set()
+        if query:
+            self.additional.set(query)
+
+    def _update(self, *_args):
+        additional = self.additional.get().strip()
+        query = self.current.refinement(additional).query if additional else self.current.config.query
+        self.combined.set(query)
+        self.meaning.configure(text=describe_query(query, self.current.config.legacy_operator))
+
+    def _accept(self):
+        if self.additional.get().strip():
+            self._close(self.additional.get().strip())
 
 
 class SaveResultsDialog(Dialog):

@@ -209,7 +209,7 @@ def apply_filters(rows: list, state: UiState, confirmed: set[str]) -> list:
 
 
 def record_history(settings: Settings, state: UiState | SearchConfig, hits: int, elapsed: float,
-                   form: dict | None = None) -> None:
+                   form: dict | None = None, *, searched_at: float | None = None) -> None:
     if form is None:
         if isinstance(state, UiState):
             form = preset_from_state(state, "")
@@ -225,6 +225,7 @@ def record_history(settings: Settings, state: UiState | SearchConfig, hits: int,
             "mode": state.mode,
             "hits": hits,
             "elapsed": round(elapsed, 3),
+            "searched_at": searched_at,
             "at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
     )

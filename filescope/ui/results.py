@@ -62,7 +62,7 @@ class ResultModel:
 
     def __init__(self) -> None:
         self.all_rows: list[Row] = []
-        self._paths: set[str] = set()
+        self._results: dict[str, FileResult] = {}
         self.visible: list[Row] = []
         self.offset = 0
         self.sort_column = "relevance"
@@ -71,10 +71,13 @@ class ResultModel:
     # ------------------------------------------------------------- content
     def add(self, result: FileResult, *, confirmed: bool) -> None:
         key = normalized_key(result.path)
-        if key in self._paths:
+        if key in self._results:
             return
-        self._paths.add(key)
+        self._results[key] = result
         self.all_rows.append(Row(result=result, confirmed=confirmed))
+
+    def contains_result(self, result: FileResult) -> bool:
+        return self._results.get(normalized_key(result.path)) is result
 
     def update_confirmed(self, path: str, confirmed: bool) -> None:
         for row in self.all_rows:
@@ -83,7 +86,7 @@ class ResultModel:
 
     def clear(self) -> None:
         self.all_rows.clear()
-        self._paths.clear()
+        self._results.clear()
         self.visible.clear()
         self.offset = 0
 

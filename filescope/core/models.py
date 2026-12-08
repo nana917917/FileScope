@@ -180,6 +180,7 @@ class Coverage:
     skipped_size: int = 0
     skipped_type: int = 0
     warnings: int = 0
+    issues_omitted: int = 0
     errors: int = 0
     cancelled: bool = False
     elapsed_seconds: float = 0.0
@@ -196,6 +197,7 @@ class Coverage:
             f" / Online-only skip {self.skipped_online:,}"
             + (f" / 警告 {self.warnings:,}" if self.warnings else "")
             + (f" / エラー {self.errors:,}" if self.errors else "")
+            + (f" / 問題記録上限・未記録 {self.issues_omitted:,}" if self.issues_omitted else "")
         )
 
     def summary_line(self, headline: str | None = None) -> str:

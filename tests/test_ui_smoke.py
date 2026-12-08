@@ -657,15 +657,22 @@ def test_tk_result_reuse_keeps_original_and_checks_hidden_results(tk_root, isola
     window.path_filter.set("shown")
     window._render_results()
     assert len(window.model.visible) == 1
-    monkeypatch.setattr("filescope.ui.main_window.simpledialog.askstring", lambda *_a, **_kw: "BBB")
+    monkeypatch.setattr("filescope.ui.dialogs.RefineResultsDialog.show", lambda _self: "BBB")
     window.refine_results()
     finish()
     assert {row.name for row in window._result_set.summary.results} == {"shown.txt", "hidden.txt"}
     assert window._result_set.source_count == 3
+    assert window.query_var.get() == "(AAA) & (BBB)"
+    assert "(AAA) & (BBB)" in window._result_conditions.get()
     window.switch_result_set()
     assert len(window.model.all_rows) == 3
+    assert window.query_var.get() == "AAA"
+    window.query_var.set("編集途中")
     window.switch_result_set()
     assert len(window.model.all_rows) == 2
+    assert window.query_var.get() == "編集途中"
+    assert "(AAA) & (BBB)" in window._result_conditions.get()
+    assert window.session is None
 
     window.tree.selection_set("0")
     window._on_select()
@@ -680,3 +687,66 @@ def test_tk_result_reuse_keeps_original_and_checks_hidden_results(tk_root, isola
     assert Settings.load().window["result_layout"] == 2
     assert window._selected_result() == selected
     shutdown(window)
+
+
+
+def test_hidden_hit_count_updates_saved_results_and_csv(tk_root, isolated_paths, tmp_path, monkeypatch):
+    folder = tmp_path / "sample"
+    folder.mkdir()
+    (folder / "hidden.txt").write_text("MATCH\nMATCH MATCH", encoding="utf-8")
+    settings = Settings(index_enabled=False, autosave_results=False)
+    window = MainWindow(tk_root, settings=settings)
+    window.root_var.set(str(folder))
+    window.query_var.set("MATCH")
+    window.start_search()
+    deadline = time.monotonic() + 10
+    while window._search_pending and time.monotonic() < deadline:
+        pump(tk_root, 0.03)
+    window.tree.selection_set("0")
+    window._on_select()
+    result = window._result_set.summary.results[0]
+    assert not result.hit_count_exact
+    window.preview.set_view("text")
+    window.path_filter.set("does-not-match")
+    window._render_results()
+    assert not window.model.visible
+    deadline = time.monotonic() + 10
+    while not result.hit_count_exact and time.monotonic() < deadline:
+        pump(tk_root, 0.03)
+    assert result.hit_count_exact and result.hit_count == 3
+    assert window._result_set.summary.total_hits == 3
+    key = window._saved_results.save("Test", window._result_set)
+    stored = window._saved_results.load(key)
+    assert stored.summary.results[0].hit_count == 3 and not stored.summary.results[0].evidence
+    output = tmp_path / "result.csv"
+    assert write_results_csv(str(output), window.model.all_rows)
+    assert ",MATCH,3,Text," in output.read_text(encoding="utf-8-sig")
+    entry = settings.history[0]
+    assert entry["searched_at"] == stored.summary.started_at
+    monkeypatch.setattr("filescope.ui.dialogs.ListDialog.show", lambda _self: (entry, 2))
+    window.query_var.set("別の入力")
+    window.open_history()
+    deadline = time.monotonic() + 10
+    while not window._result_set.saved_at and time.monotonic() < deadline:
+        pump(tk_root, 0.03)
+    assert window._result_set.saved_name == "Test" and window.session is None
+    assert window.query_var.get() == "MATCH" and "保存時点" in window._progress_text.get()
+    shutdown(window)
+
+
+def test_refinement_dialog_reuses_builder_and_shows_combined_query(tk_root, monkeypatch):
+    from types import SimpleNamespace
+
+    from filescope.core.coordinator import SearchConfig
+    from filescope.core.saved_results import ResultSet
+    from filescope.ui import dialogs
+
+    current = ResultSet(SearchConfig(query="AAA"), SimpleNamespace(results=[1], issues=[],
+                        truncated=False, coverage=SimpleNamespace(cancelled=True), work_counts={}))
+    dialog = dialogs.RefineResultsDialog(tk_root, current)
+    monkeypatch.setattr(dialogs.ConditionBuilderDialog, "show", lambda _self: "2of(BBB, CCC, DDD)")
+    dialog._builder()
+    assert dialog.original.get() == "AAA"
+    assert dialog.combined.get() == "(AAA) & (2of(BBB, CCC, DDD))"
+    dialog._accept()
+    assert dialog.result == "2of(BBB, CCC, DDD)"

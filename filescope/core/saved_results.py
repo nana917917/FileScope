@@ -7,6 +7,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 
 from .. import paths
@@ -29,12 +30,16 @@ class ResultSet:
     saved_name: str = ""
     saved_at: float = 0.0
     retried_count: int = 0
+    retry_coverage: Coverage | None = None
+    retry_settings: str = ""
+    retry_omitted: bool = False
 
     @property
     def incomplete(self) -> bool:
         coverage = self.summary.coverage
-        return bool(self.summary.truncated or coverage.cancelled or coverage.errors
+        return bool(self.summary.issues or self.summary.truncated or coverage.cancelled or coverage.errors
                     or coverage.warnings or coverage.skipped_size or coverage.skipped_online
+                    or coverage.issues_omitted or self.retry_omitted
                     or self.summary.work_counts.get("fast_pdf_direct")
                     or coverage.unsearched > coverage.skipped_type)
 
@@ -42,43 +47,36 @@ class ResultSet:
         return replace(self.config, query=f"({self.config.query}) & ({additional_query})")
 
 
-def merge_retry(origin: ResultSet, retry: Summary, targets: tuple[str, ...]) -> ResultSet:
+NON_FILE_ISSUES = frozenset({"scan-dir", "scan-stat", "result-cap"})
+
+
+def merge_retry(origin: ResultSet, retry: Summary, targets: tuple[str, ...], *, settings: str = "") -> ResultSet:
+    """Merge rows and recorded issues. Keep original coverage and retry measurements distinct."""
     if retry.coverage.cancelled or retry.truncated:
         return origin
     keys = {normalized_key(path) for path in targets}
-    remaining = [issue for issue in origin.summary.issues if normalized_key(issue.path) not in keys]
-    removed = [issue for issue in origin.summary.issues if normalized_key(issue.path) in keys]
-    issues = remaining + retry.issues
-    results = [item for item in origin.summary.results if normalized_key(item.path) not in keys]
-    results.extend(retry.results)
+    remaining = [
+        issue for issue in origin.summary.issues
+        if issue.code in NON_FILE_ISSUES or normalized_key(issue.path) not in keys
+    ]
+    if retry.coverage.issues_omitted:
+        # Some targets' problems may be missing from the retry record.
+        remaining = list(origin.summary.issues)
+    recorded = list(dict.fromkeys([*remaining, *retry.issues]))
+    issues = recorded[:origin.config.max_issues]
+    omitted = retry.coverage.issues_omitted or len(recorded) > len(issues)
+    results = {normalized_key(item.path): item for item in origin.summary.results
+               if normalized_key(item.path) not in keys}
+    results.update((normalized_key(item.path), item) for item in retry.results)
     overflow = len(results) > origin.config.max_results
-    results = results[:origin.config.max_results]
-    old = origin.summary.coverage
-    new = retry.coverage
-    previously_unscanned = {
-        normalized_key(issue.path) for issue in removed
-        if issue.code in ("file-changed", "target-unavailable", "worker", "size-limit")
-    }
-    # Preserve undisplayed problems and replace counts for retried paths only.
-    coverage = replace(
-        old, hits=len(results),
-        scanned=max(0, min(old.discovered, old.scanned - len(keys - previously_unscanned) + new.scanned)),
-        warnings=max(0, old.warnings - sum(_warning(issue) for issue in removed)) + new.warnings,
-        errors=max(0, old.errors - sum(issue.severity is Severity.ERROR for issue in removed)) + new.errors,
-        skipped_size=max(0, old.skipped_size - sum(issue.code == "size-limit" for issue in removed)) + new.skipped_size,
-        skipped_online=max(0, old.skipped_online - sum(issue.code == "online-only" for issue in removed))
-        + new.skipped_online,
-    )
-    return replace(origin, retried_count=origin.retried_count + len(keys), summary=replace(
-        origin.summary, results=results, issues=issues, coverage=coverage,
-        truncated=origin.summary.truncated or overflow,
-        total_hits=sum(item.hit_count for item in results),
-    ))
-
-
-def _warning(issue: Issue) -> bool:
-    return issue.severity is Severity.WARN or (
-        issue.severity is Severity.SKIP and issue.code not in ("size-limit", "online-only")
+    rows = list(results.values())[:origin.config.max_results]
+    return replace(origin,
+        retried_count=origin.retried_count + len(keys),
+        retry_coverage=retry.coverage, retry_settings=settings,
+        retry_omitted=origin.retry_omitted or bool(omitted),
+        summary=replace(origin.summary, results=rows, issues=issues,
+            truncated=origin.summary.truncated or overflow,
+            total_hits=sum(item.hit_count for item in rows)),
     )
 
 
@@ -100,6 +98,9 @@ class SavedResults:
             raise
         return db
 
+    def size_bytes(self) -> int:
+        return os.path.getsize(self.path) if os.path.isfile(self.path) else 0
+
     def list(self) -> list[tuple[int, str, float, int]]:
         with closing(self._connect()) as db:
             return db.execute(
@@ -112,18 +113,25 @@ class SavedResults:
             raise ValueError("保存名を入力してください")
         summary = result_set.summary
         stats = asdict(replace(summary, results=[], issues=[]))
+        issues_omitted = stats["coverage"].pop("issues_omitted")
+        rows = [_serialize_result(row, include_evidence) for row in summary.results]
+        stats["total_hits"] = sum(row["hit_count"] for row in rows)
         config = asdict(replace(result_set.config, confirmed=frozenset()))
         del config["confirmed"]
         data = json.dumps({
             "version": SNAPSHOT_VERSION,
             "config": config,
             "summary": stats,
-            "results": [asdict(row if include_evidence else replace(row, evidence=[])) for row in summary.results],
+            "results": rows,
+            "issues_omitted": issues_omitted,
             "issues": [asdict(replace(issue, detail="")) for issue in summary.issues],
             "scope": result_set.scope,
             "source_count": result_set.source_count,
             "source_limited": result_set.source_limited,
             "retried_count": result_set.retried_count,
+            "retry_coverage": asdict(result_set.retry_coverage) if result_set.retry_coverage else None,
+            "retry_settings": result_set.retry_settings,
+            "retry_omitted": result_set.retry_omitted,
         }, ensure_ascii=False, separators=(",", ":"))
         with closing(self._connect()) as db, db:
             cursor = db.execute(
@@ -146,16 +154,25 @@ class SavedResults:
         cfg["limits"] = ResourceLimits(**cfg["limits"])
         config = SearchConfig(**cfg)
         stats = data["summary"]
-        stats["coverage"] = Coverage(**stats["coverage"])
+        stats["coverage"] = Coverage(**({"issues_omitted": data.get("issues_omitted", 0)} | stats["coverage"]))
         stats["index_coverage"] = tuple(stats["index_coverage"])
         stats["results"] = [_restore_result(item) for item in data["results"]]
         stats["issues"] = [Issue(**(item | {"severity": Severity(item["severity"])})) for item in data["issues"]]
+        retry = data.get("retry_coverage")
         return ResultSet(config, Summary(**stats), data["scope"], data["source_count"],
-                         data["source_limited"], name, saved_at, data.get("retried_count", 0))
+                         data["source_limited"], name, saved_at, data.get("retried_count", 0),
+                         Coverage(**retry) if retry else None, data.get("retry_settings", ""), data.get("retry_omitted", False))
 
     def delete(self, key: int) -> None:
         with closing(self._connect()) as db, db:
             db.execute("DELETE FROM saved WHERE id=?", (key,))
+
+
+def _serialize_result(row: FileResult, include_evidence: bool) -> dict:
+    row = copy(row)
+    if not include_evidence:
+        row.evidence = []
+    return asdict(row)
 
 
 def _restore_result(item: dict) -> FileResult:
