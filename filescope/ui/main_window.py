@@ -925,6 +925,7 @@ class MainWindow(ttk.Frame):
         scope, origin = self._run_scope, self._run_origin
         self._run_scope, self._run_origin = "all", None
         config = self.session.config if self.session else self.state.to_config(self.settings)
+        summary.total_hits = sum(item.hit_count for item in summary.results)
         result_set = ResultSet(config, summary)
         self._finish_buttons()
         self._stop_progress()
@@ -1518,6 +1519,8 @@ class MainWindow(ttk.Frame):
             label = "検索終了（結果上限）"
         elif summary.coverage.cancelled:
             label = "検索中断"
+        elif result_set.retry_coverage:
+            label = "再試行を反映した結果"
         elif result_set.incomplete:
             label = "検索終了（一部未確認あり）"
         else:
@@ -1529,7 +1532,7 @@ class MainWindow(ttk.Frame):
         if summary.work_counts.get("fast_pdf_direct"):
             parts.append("高速：直接読込のPDFはOCRなし")
         if result_set.retried_count:
-            parts.append(f"再試行反映｜現在の問題記録 {len(summary.issues):,}件")
+            parts.append(f"現在の問題記録 {len(summary.issues):,}件")
         if summary.coverage.issues_omitted or result_set.retry_omitted:
             parts.append("問題記録上限・未記録あり")
         if result_set.saved_at:
